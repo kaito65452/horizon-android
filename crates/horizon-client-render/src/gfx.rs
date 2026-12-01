@@ -5633,9 +5633,11 @@ impl Renderer {
             .map(pack_timing::PassTiming::medians)
             .unwrap_or_default()
     }
-    /// The macros of the GL extensions this device gives shader packs: subgroups, when it
-    /// has them.
+    /// The macros of this device for shader packs: its GL vendor and renderer family
+    /// (`MC_GL_VENDOR_ARM`, `MC_GL_RENDERER_MALI`...) and the GL extensions it has: subgroups,
+    /// when it has them.
     pub fn define_pack_macros(&self, macros: &mut horizon_shaders::Macros) {
+        macros.define_gpu(self.info.vendor, &self.info.name);
         if self.device.features().contains(wgpu::Features::SUBGROUP) {
             for ext in [
                 "basic",
@@ -6571,12 +6573,18 @@ impl Renderer {
         self.phase2_pages.clear();
         self.solid_runs.clear();
         self.phase2_runs.clear();
+        let pack_solid_terrain = !frame.title
+            && self
+                .pack_post
+                .as_ref()
+                .and_then(|p| p.1.as_ref())
+                .is_some_and(pack_post::PackPost::has_solid_terrain);
         let split_terrain = self.opaque_terrain.is_some()
             && self.opaque_terrain_on
             && cull.is_none()
             && visible_lods.is_empty()
             && self.native.is_none()
-            && self.pack_post.is_none();
+            && (!pack_terrain || pack_solid_terrain);
         // Negative origins encode LOD crossfades; preserve their original shader.
         let static_cutout = self.static_cutout_on
             && split_terrain
@@ -8414,7 +8422,7 @@ impl Renderer {
                 |rp: &mut wgpu::RenderPass<'_>,
                  list: pack_post::TerrainList,
                  page: &dyn Fn(&mut wgpu::RenderPass<'_>, u32),
-                 geometry: Option<(u32, u32, &wgpu::BindGroupLayout)>| {
+                 geometry: Option<(u32, u32, Option<&wgpu::BindGroup>)>| {
                     use pack_post::TerrainList as L;
                     let shadow = matches!(list, L::ShadowSolid | L::ShadowTranslucent);
                     if !(if shadow {
@@ -8428,25 +8436,19 @@ impl Renderer {
                         Some(flat) => {
                             let [shadow, shadow_translucent] = flat.shadow_calls;
                             let calls = match list {
-                                L::Solid => &flat.calls[..flat.solid_calls],
+                                L::SolidOpaque | L::SolidCutout | L::Solid => {
+                                    &flat.calls[..flat.solid_calls]
+                                }
                                 L::Translucent => flat.translucent_calls(),
                                 L::ShadowSolid => &flat.calls[shadow..shadow_translucent],
                                 L::ShadowTranslucent => &flat.calls[shadow_translucent..],
                             };
                             match geometry {
-                                Some((instances, group_slot, layout)) => {
-                                    if group_slot != 3 {
-                                        let indices = self.device.create_bind_group(
-                                            &wgpu::BindGroupDescriptor {
-                                                label: Some("Shader pack geometry indices"),
-                                                layout,
-                                                entries: &[wgpu::BindGroupEntry {
-                                                    binding: 0,
-                                                    resource: flat.indices.as_entire_binding(),
-                                                }],
-                                            },
-                                        );
-                                        rp.set_bind_group(group_slot, &indices, &[]);
+                                Some((instances, group_slot, indices)) => {
+                                    if group_slot != 3
+                                        && let Some(indices) = indices
+                                    {
+                                        rp.set_bind_group(group_slot, indices, &[]);
                                     }
                                     let vertices = |p| self.arena.buffer(p);
                                     flat.draw_geometry(rp, calls, vertices, page, instances);
@@ -8460,6 +8462,10 @@ impl Renderer {
                             rp.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                             rp.set_vertex_buffer(1, self.instances.slice(..));
                             let (first, count) = match list {
+                                L::SolidOpaque => (0, opaque_draws),
+                                L::SolidCutout => {
+                                    (opaque_draws, solid_draws.saturating_sub(opaque_draws))
+                                }
                                 L::Solid => (0, solid_draws),
                                 L::Translucent => (solid_draws, translucent_draws),
                                 L::ShadowSolid => (shadow_first, shadow_solid),
@@ -8491,6 +8497,7 @@ impl Renderer {
                 [self.config.width, self.config.height],
                 &pages,
                 flat_indices,
+                split_terrain && !flat_frame,
                 &mut terrain,
             );
             self.pack_post = Some((dimension, Some(post)));

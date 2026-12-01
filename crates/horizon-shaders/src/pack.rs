@@ -2,12 +2,12 @@
 //! the root (licences, readmes, decoy folders) is ignored (spec 1.1). Every path a pack uses is
 //! relative to that `shaders` folder, written with `/`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use zip::ZipArchive;
 
@@ -19,6 +19,9 @@ pub struct Pack {
     /// The values the player chose for the pack's options, applied to its sources as they are
     /// read (`options::apply`).
     chosen: BTreeMap<String, String>,
+    /// Normalized path to decoded text with `chosen` applied: shared `.glsl` headers are read
+    /// across dozens of stages, so decompressing and applying options once cuts load time.
+    text_cache: Mutex<HashMap<String, Option<Arc<str>>>>,
 }
 
 enum Files {
@@ -76,6 +79,7 @@ impl Pack {
             name,
             files,
             chosen: BTreeMap::new(),
+            text_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -86,6 +90,7 @@ impl Pack {
             name: name.to_owned(),
             files,
             chosen: BTreeMap::new(),
+            text_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -122,6 +127,7 @@ impl Pack {
             .into_iter()
             .filter(|(name, value)| options.get(name).is_some_and(|o| o.values.contains(value)))
             .collect();
+        self.text_cache.get_mut().unwrap().clear();
         self
     }
 
@@ -134,12 +140,16 @@ impl Pack {
     /// doesn't exist or the path leaves the folder.
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         let path = normalize(path)?;
+        self.read_normalized(&path)
+    }
+
+    fn read_normalized(&self, path: &str) -> Option<Vec<u8>> {
         match &self.files {
-            Files::Folder(root) => fs::read(root.join(&path)).ok(),
+            Files::Folder(root) => fs::read(root.join(path)).ok(),
             Files::Zip { archive, entries } => {
                 // A clone shares the bytes and the central directory; reading needs `&mut`.
                 let mut archive = archive.clone();
-                let mut entry = archive.by_index(*entries.get(&path)?).ok()?;
+                let mut entry = archive.by_index(*entries.get(path)?).ok()?;
                 let mut out = Vec::with_capacity(entry.size() as usize);
                 entry.read_to_end(&mut out).ok()?;
                 Some(out)
@@ -150,15 +160,23 @@ impl Pack {
     /// A text file, decoded as UTF-8 (invalid bytes replaced) without its byte-order mark, with
     /// the chosen option values in its sources.
     pub fn read_text(&self, path: &str) -> Option<String> {
-        let bytes = self.read(path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let source = !path.ends_with(".properties") && !path.ends_with(".lang");
-        Some(if source && !self.chosen.is_empty() {
-            crate::options::apply(text, &self.chosen)
-        } else {
-            text.to_owned()
-        })
+        let key = normalize(path)?;
+        if let Some(hit) = self.text_cache.lock().unwrap().get(&key) {
+            return hit.as_deref().map(str::to_owned);
+        }
+        let decoded = self.read_normalized(&key).map(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let source = !key.ends_with(".properties") && !key.ends_with(".lang");
+            if source && !self.chosen.is_empty() {
+                crate::options::apply(text, &self.chosen)
+            } else {
+                text.to_owned()
+            }
+        });
+        let cached: Option<Arc<str>> = decoded.as_deref().map(Arc::from);
+        self.text_cache.lock().unwrap().insert(key, cached);
+        decoded
     }
 
     pub fn exists(&self, path: &str) -> bool {

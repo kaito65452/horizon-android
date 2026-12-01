@@ -23,6 +23,12 @@ use crate::{GbuffersInputs, Macros, Pack, Preprocessed, Program, Properties, Tar
 /// Which group of 2.1 a program belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
+    /// `setup`..`setup99`: compute or composite stages run once on pack load/resize to populate
+    /// persistent LUTs before the first frame (Iris 2.1).
+    Setup,
+    /// `begin`..`begin99`: compute or composite stages at the very start of every frame, before
+    /// the shadow pass and `prepare`.
+    Begin,
     Prepare,
     Deferred,
     Composite,
@@ -112,8 +118,19 @@ const WATER: [&str; 5] = [
     "gbuffers_basic",
 ];
 
-/// `gbuffers_terrain` and its fallbacks (2.3).
-const TERRAIN: [&str; 4] = [
+/// `gbuffers_terrain_solid` and its fallbacks for opaque geometry (Early-ZS, no alpha test).
+const TERRAIN_SOLID: [&str; 5] = [
+    "gbuffers_terrain_solid",
+    "gbuffers_terrain",
+    "gbuffers_textured_lit",
+    "gbuffers_textured",
+    "gbuffers_basic",
+];
+
+/// `gbuffers_terrain` cutout and its fallbacks (2.3).
+const TERRAIN: [&str; 6] = [
+    "gbuffers_terrain_cutout",
+    "gbuffers_terrain_cutout_mipped",
     "gbuffers_terrain",
     "gbuffers_textured_lit",
     "gbuffers_textured",
@@ -191,12 +208,54 @@ pub const CELESTIAL_BLEND: Blend = [
     Factor::OneMinusSrcAlpha,
 ];
 
-const GROUPS: [(Group, &str); 4] = [
+const GROUPS: [(Group, &str); 6] = [
+    (Group::Setup, "setup"),
+    (Group::Begin, "begin"),
     (Group::Prepare, "prepare"),
     (Group::Deferred, "deferred"),
     (Group::Composite, "composite"),
     (Group::Final, "final"),
 ];
+
+/// `scale.<program> = <scale> [<offsetX> <offsetY>]`: sub-viewport scaling inside a pass's
+/// colour target (Iris 3.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scale {
+    pub scale: [f32; 2],
+    pub offset: [f32; 2],
+}
+
+impl Scale {
+    fn parse(value: &str) -> Option<Self> {
+        let mut nums = value.split_whitespace().map(|w| w.parse::<f32>().ok());
+        let s = nums.next()??;
+        if !s.is_finite() || s <= 0.0 {
+            return None;
+        }
+        let offset = match (nums.next(), nums.next(), nums.next()) {
+            (None, _, _) => [0.0, 0.0],
+            (Some(Some(x)), Some(Some(y)), None)
+                if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 =>
+            {
+                [x, y]
+            }
+            _ => return None,
+        };
+        Some(Self {
+            scale: [s.min(1.0), s.min(1.0)],
+            offset,
+        })
+    }
+
+    /// Viewport `(x, y, width, height)` inside an attachment of `size` pixels.
+    pub fn viewport(self, size: [u32; 2]) -> [f32; 4] {
+        let x = (size[0] as f32 * self.offset[0]).min((size[0] - 1) as f32);
+        let y = (size[1] as f32 * self.offset[1]).min((size[1] - 1) as f32);
+        let w = (size[0] as f32 * self.scale[0]).clamp(1.0, size[0] as f32 - x);
+        let h = (size[1] as f32 * self.scale[1]).clamp(1.0, size[1] as f32 - y);
+        [x, y, w, h]
+    }
+}
 
 pub struct PostProgram {
     /// The program's name (`composite3`).
@@ -208,8 +267,12 @@ pub struct PostProgram {
     pub buffers: Vec<u32>,
     /// `flip.<name>.<buffer>`: buffers forced to flip (true) or kept (false) after this program.
     pub flips: Vec<(u32, bool)>,
-    /// How a gbuffers program's output blends into its buffers; `None` writes them.
+    /// How this program's output blends into its buffers; `None` overwrites them.
     pub blend: Option<Blend>,
+    /// `blend.<program>.<buffer>`: per-buffer blend overrides (`None` for `off`).
+    pub buffer_blends: Vec<(u32, Option<Blend>)>,
+    /// `scale.<program>`: sub-viewport scale and offset inside its target.
+    pub scale: Option<Scale>,
     /// Bit n: `colortex<n>MipmapEnabled` in its fragment stage, so buffer n's mip chain is
     /// regenerated right before it (6.1.7; not for gbuffers programs).
     pub mipmaps: u16,
@@ -366,10 +429,15 @@ pub struct Post {
     /// The folder the programs came from: `""` for `shaders` itself, else `world0`...
     pub folder: String,
     pub programs: Vec<PostProgram>,
-    /// The flips of the virtual `deferred_pre` and `composite_pre` (6.1.6).
+    /// The flips of the virtual `begin_pre`, `deferred_pre` and `composite_pre` (6.1.6).
+    pub begin_pre: Vec<(u32, bool)>,
     pub deferred_pre: Vec<(u32, bool)>,
     pub composite_pre: Vec<(u32, bool)>,
-    /// What draws solid and cutout terrain, when the game asked for it and one loads.
+    /// What draws opaque terrain without `discard` (`gbuffers_terrain_solid`, or `terrain`'s
+    /// program without fixed-function alpha test when its `.fsh` has no `discard`) so tile GPUs
+    /// keep Early-ZS / Forward Pixel Kill.
+    pub terrain_solid: Option<PostProgram>,
+    /// What draws cutout terrain, when the game asked for it and one loads.
     pub terrain: Option<PostProgram>,
     /// What draws translucent terrain (water, stained glass) after deferred.
     pub water: Option<PostProgram>,
@@ -472,8 +540,10 @@ pub fn load_post(
     let mut post = Post {
         folder: folder.to_owned(),
         programs: Vec::new(),
+        begin_pre: flips(properties, "begin_pre"),
         deferred_pre: flips(properties, "deferred_pre"),
         composite_pre: flips(properties, "composite_pre"),
+        terrain_solid: None,
         terrain: None,
         water: None,
         sky: None,
@@ -564,31 +634,38 @@ pub fn load_post(
             }
         }
     }
-    let mut gbuffers = |names: &[&str], group, inputs: &GbuffersInputs| {
-        names.iter().find_map(|name| {
-            // `alphaTest.<program>` replaces the geometry's default test (OQ-23).
-            let key = properties.get(&format!("alphaTest.{name}"));
-            let test = key.and_then(|v| crate::AlphaTest::parse(v.trim()));
-            let mut inputs = inputs.clone();
-            if let Some(test) = test {
-                inputs.alpha_test = test;
-            }
-            loader.load(name.to_string(), group, |v, f| {
-                translate_gbuffers(v, f, Target::Buffers, &inputs)
+    let mut gbuffers =
+        |names: &[&str], group, inputs: &GbuffersInputs, geom: Option<&crate::GeometryInputs>| {
+            names.iter().find_map(|name| {
+                // `alphaTest.<program>` replaces the geometry's default test (OQ-23).
+                let key = properties.get(&format!("alphaTest.{name}"));
+                let test = key.and_then(|v| crate::AlphaTest::parse(v.trim()));
+                let mut inputs = inputs.clone();
+                if let Some(test) = test {
+                    inputs.alpha_test = test;
+                }
+                loader.geometry = geom.cloned().map(|mut g| {
+                    g.inputs.alpha_test = inputs.alpha_test;
+                    g
+                });
+                let p = loader.load(name.to_string(), group, |v, f| {
+                    translate_gbuffers(v, f, Target::Buffers, &inputs)
+                });
+                loader.geometry = None;
+                p
             })
-        })
-    };
+        };
     // The sky blends as vanilla draws its sunset fan and stars unless `blend.*` says otherwise.
     let sky = inputs
         .sky
         .as_ref()
-        .and_then(|i| gbuffers(&SKY, Group::Gbuffers, i));
+        .and_then(|i| gbuffers(&SKY, Group::Gbuffers, i, None));
     let sky = sky.map(|mut p| {
         p.blend = blend(properties, &p.name).unwrap_or(Some(TRANSLUCENT_BLEND));
         p
     });
     let celestial = inputs.celestial.as_ref();
-    let sky_textured = celestial.and_then(|i| gbuffers(&SKY_TEXTURED, Group::Gbuffers, i));
+    let sky_textured = celestial.and_then(|i| gbuffers(&SKY_TEXTURED, Group::Gbuffers, i, None));
     let sky_textured = sky_textured.map(|mut p| {
         p.blend = blend(properties, &p.name).unwrap_or(Some(CELESTIAL_BLEND));
         p
@@ -603,8 +680,8 @@ pub fn load_post(
     };
     let (entities, block) = match &inputs.entities {
         Some(i) => (
-            entity_blend(gbuffers(&ENTITIES, Group::Gbuffers, i)),
-            entity_blend(gbuffers(&BLOCK, Group::Gbuffers, i)),
+            entity_blend(gbuffers(&ENTITIES, Group::Gbuffers, i, None)),
+            entity_blend(gbuffers(&BLOCK, Group::Gbuffers, i, None)),
         ),
         None => (None, None),
     };
@@ -625,7 +702,8 @@ pub fn load_post(
                 p
             })
         };
-    let mut gbuffers_dyn = |names: &[&str], i: &GbuffersInputs| gbuffers(names, Group::Gbuffers, i);
+    let mut gbuffers_dyn =
+        |names: &[&str], i: &GbuffersInputs| gbuffers(names, Group::Gbuffers, i, None);
     let entities_translucent = translucent(&ENTITIES_TRANSLUCENT, 0.0, &mut gbuffers_dyn);
     let particles = translucent(&PARTICLES, 0.1, &mut gbuffers_dyn);
     // Clouds blend, as vanilla's do (OQ-23).
@@ -641,7 +719,7 @@ pub fn load_post(
     let weather = inputs
         .weather
         .as_ref()
-        .and_then(|i| gbuffers(&WEATHER, Group::Translucent, i));
+        .and_then(|i| gbuffers(&WEATHER, Group::Translucent, i, None));
     let weather = weather.map(|mut p| {
         p.blend = blend(properties, &p.name).unwrap_or(Some(TRANSLUCENT_BLEND));
         p
@@ -650,22 +728,52 @@ pub fn load_post(
     let hand = inputs
         .hand
         .as_ref()
-        .and_then(|i| gbuffers(&HAND, Group::Gbuffers, i))
+        .and_then(|i| gbuffers(&HAND, Group::Gbuffers, i, None))
         .map(|mut p| {
             p.blend = blend(properties, &p.name).flatten();
             p
         });
-    if let Some(inputs) = &inputs.terrain {
-        // Solid and cutout terrain draw together: the cutout test, unless `alphaTest.*` says
-        // otherwise (3.2).
-        let mut cutout = inputs.clone();
+    if let Some(terrain_in) = &inputs.terrain {
+        let geom = inputs.terrain_geometry.as_ref();
+        // Cutout terrain uses `> 0.1` unless `alphaTest.*` says otherwise (3.2).
+        let mut cutout = terrain_in.clone();
         cutout.alpha_test = cutout.alpha_test.or(Some(crate::AlphaTest {
             op: ">",
             reference: 0.1,
         }));
-        let terrain = gbuffers(&TERRAIN, Group::Gbuffers, &cutout);
+        let terrain = gbuffers(&TERRAIN, Group::Gbuffers, &cutout, geom);
+        // Opaque terrain (`gbuffers_terrain_solid`, or `terrain`'s program without fixed-function
+        // alpha test when its fragment source has no manual `discard`) keeps Early-ZS on Mali.
+        let in_folder = |f: &str| match folder {
+            "" => pack.exists(f),
+            d => pack.exists(&format!("{d}/{f}")),
+        };
+        let has_solid =
+            in_folder("gbuffers_terrain_solid.vsh") && in_folder("gbuffers_terrain_solid.fsh");
+        let split_from_terrain = terrain.as_ref().is_some_and(|t| {
+            properties.get(&format!("alphaTest.{}", t.name)).is_none()
+                && t.program.as_ref().is_some_and(|p| {
+                    p.fragment
+                        .functions
+                        .iter()
+                        .filter(|(_, f)| f.name.as_deref() != Some("main"))
+                        .all(|(_, f)| !fragment_kills(f))
+                })
+        });
+        let mut terrain_solid = if has_solid {
+            gbuffers(&TERRAIN_SOLID, Group::Gbuffers, terrain_in, geom)
+        } else if split_from_terrain {
+            let chain = [terrain.as_ref().unwrap().name.as_str()];
+            gbuffers(&chain, Group::Gbuffers, terrain_in, geom)
+        } else {
+            None
+        };
         // gbuffers_water falls back to gbuffers_terrain's chain (2.3).
-        let water = gbuffers(&WATER, Group::Translucent, inputs);
+        let water = gbuffers(&WATER, Group::Translucent, terrain_in, geom);
+        if let Some(p) = &mut terrain_solid {
+            p.blend = blend(properties, &p.name).flatten();
+        }
+        loader.post.terrain_solid = terrain_solid;
         loader.post.terrain = terrain;
         loader.post.water = water.map(|mut p| {
             p.blend = blend(properties, &p.name).unwrap_or(Some(TRANSLUCENT_BLEND));
@@ -714,6 +822,7 @@ fn load_shadow(
 ) {
     let post = &*loader.post;
     let gbuffers = [
+        &post.terrain_solid,
         &post.terrain,
         &post.water,
         &post.sky,
@@ -852,7 +961,12 @@ impl Loader<'_> {
             // A program of compute stages only (`.csh` without `.vsh` and `.fsh`).
             let composite = matches!(
                 group,
-                Group::Prepare | Group::Deferred | Group::Composite | Group::ShadowComp
+                Group::Setup
+                    | Group::Begin
+                    | Group::Prepare
+                    | Group::Deferred
+                    | Group::Composite
+                    | Group::ShadowComp
             );
             if !on || !composite || !self.pack.exists(&path("csh")) {
                 return None;
@@ -860,11 +974,13 @@ impl Loader<'_> {
             let compute = self.compute(&name);
             return (!compute.is_empty()).then(|| PostProgram {
                 flips: flips(self.properties, &name),
+                blend: blend(self.properties, &name).flatten(),
+                buffer_blends: buffer_blends(self.properties, &name),
+                scale: program_scale(self.properties, &name),
                 name,
                 group,
                 program: None,
                 buffers: Vec::new(),
-                blend: None,
                 mipmaps: 0,
                 compute,
                 geometry_triangles: 0,
@@ -936,7 +1052,9 @@ impl Loader<'_> {
             }
         };
         let compute = match group {
-            Group::Prepare
+            Group::Setup
+            | Group::Begin
+            | Group::Prepare
             | Group::Deferred
             | Group::Composite
             | Group::Final
@@ -945,11 +1063,13 @@ impl Loader<'_> {
         };
         Some(PostProgram {
             flips: flips(self.properties, &name),
+            blend: blend(self.properties, &name).flatten(),
+            buffer_blends: buffer_blends(self.properties, &name),
+            scale: program_scale(self.properties, &name),
             name,
             group,
             program: Some(program),
             buffers,
-            blend: None,
             mipmaps,
             compute,
             geometry_triangles: 0,
@@ -1036,18 +1156,22 @@ impl Loader<'_> {
         self.post.config.read(vertex);
         self.post.config.read(fragment);
         let mut buffers = config::draw_buffers(fragment).unwrap_or_else(|| (0..8).collect());
-        let kept = buffers
-            .iter()
-            .position(|&b| b >= 2)
-            .unwrap_or(buffers.len());
-        buffers.truncate(kept);
+        if group.shadow() {
+            let kept = buffers
+                .iter()
+                .position(|&b| b >= 2)
+                .unwrap_or(buffers.len());
+            buffers.truncate(kept);
+        }
         Some(PostProgram {
             flips: flips(self.properties, &name),
+            blend: blend(self.properties, &name).flatten(),
+            buffer_blends: buffer_blends(self.properties, &name),
+            scale: program_scale(self.properties, &name),
             name,
             group,
             program: Some(program),
             buffers,
-            blend: None,
             mipmaps: 0,
             compute: Vec::new(),
             geometry_triangles: triangles,
@@ -1152,10 +1276,8 @@ fn enabled(
     eval_condition(&condition, macros).ok() != Some(0)
 }
 
-/// `blend.<program>`: `Some(None)` for `off`, `Some(factors)`, or `None` when absent or not
-/// four known factors.
-fn blend(properties: &Properties, program: &str) -> Option<Option<Blend>> {
-    let value = properties.get(&format!("blend.{program}"))?.trim();
+fn parse_blend(value: &str) -> Option<Option<Blend>> {
+    let value = value.trim();
     if value == "off" {
         return Some(None);
     }
@@ -1163,7 +1285,54 @@ fn blend(properties: &Properties, program: &str) -> Option<Option<Blend>> {
         .split_whitespace()
         .map(Factor::parse)
         .collect::<Option<_>>()?;
-    Some(Some(factors.try_into().ok()?))
+    match factors.as_slice() {
+        [a, b] => Some(Some([*a, *b, *a, *b])),
+        [a, b, c, d] => Some(Some([*a, *b, *c, *d])),
+        _ => None,
+    }
+}
+
+/// `blend.<program>`: `Some(None)` for `off`, `Some(factors)`, or `None` when absent or not
+/// four known factors.
+fn blend(properties: &Properties, program: &str) -> Option<Option<Blend>> {
+    parse_blend(properties.get(&format!("blend.{program}"))?)
+}
+
+/// `blend.<program>.<buffer>`: per-attachment blend overrides (`off` or four GL factors).
+fn buffer_blends(properties: &Properties, program: &str) -> Vec<(u32, Option<Blend>)> {
+    let prefix = format!("blend.{program}.");
+    properties
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let tail = e.key.strip_prefix(&prefix)?;
+            let buffer = config::buffer_index(tail)
+                .or_else(|| tail.parse::<usize>().ok().filter(|n| *n < crate::BUFFERS))?;
+            let blend = parse_blend(&e.value)?;
+            Some((buffer as u32, blend))
+        })
+        .collect()
+}
+
+fn program_scale(properties: &Properties, program: &str) -> Option<Scale> {
+    Scale::parse(properties.get(&format!("scale.{program}"))?)
+}
+
+/// Whether `f` already contains a GLSL `discard` (`naga::Statement::Kill`) anywhere in its body.
+fn fragment_kills(f: &naga::Function) -> bool {
+    fn has_kill(block: &[naga::Statement]) -> bool {
+        block.iter().any(|s| match s {
+            naga::Statement::Kill => true,
+            naga::Statement::Block(b) => has_kill(b),
+            naga::Statement::If { accept, reject, .. } => has_kill(accept) || has_kill(reject),
+            naga::Statement::Switch { cases, .. } => cases.iter().any(|c| has_kill(&c.body)),
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => has_kill(body) || has_kill(continuing),
+            _ => false,
+        })
+    }
+    has_kill(&f.body)
 }
 
 /// `flip.<program>.<buffer>=<bool>` keys of one program.
@@ -1589,6 +1758,84 @@ mod tests {
         assert_eq!(
             post.config.buffers[2].format,
             crate::Format::parse("RGBA16F").unwrap()
+        );
+    }
+
+    #[test]
+    fn setup_begin_terrain_solid_blends_and_scale_load() {
+        let pack = Pack::from_zip_bytes(
+            "t",
+            zip(&[
+                ("shaders/setup.csh", "#version 430\nlayout(local_size_x=1) in;\nvoid main(){}\n"),
+                ("shaders/begin.vsh", VSH),
+                ("shaders/begin.fsh", FSH),
+                ("shaders/gbuffers_terrain.vsh", VSH),
+                (
+                    "shaders/gbuffers_terrain.fsh",
+                    "#version 120\nvarying vec2 uv;\nvoid main() { gl_FragColor = vec4(uv, 0.0, 1.0); }\n",
+                ),
+                ("shaders/composite.vsh", VSH),
+                ("shaders/composite.fsh", FSH),
+            ]),
+        )
+        .unwrap();
+        let props = Properties::parse(
+            "flip.begin_pre.colortex2 = true\n\
+             blend.composite.colortex3 = ONE ZERO\n\
+             blend.composite.gaux1 = off\n\
+             scale.composite = 0.5 0.25 0.0\n",
+            &Macros::standard(),
+        );
+        let inputs = GameInputs {
+            terrain: Some(crate::GbuffersInputs {
+                declarations: "layout(location = 0) in vec3 hz_v_pos;".into(),
+                body: "    hz_Vertex = vec4(hz_v_pos, 1.0);\n".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let post = load_post(&pack, "", &props, &Macros::standard(), &inputs);
+        assert!(post.notes.is_empty(), "{:?}", post.notes);
+        assert_eq!(post.begin_pre, [(2, true)]);
+        let names: Vec<_> = post
+            .programs
+            .iter()
+            .map(|p| (p.name.as_str(), p.group))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("setup", Group::Setup),
+                ("begin", Group::Begin),
+                ("composite", Group::Composite),
+            ]
+        );
+        // `terrain_solid` has no Kill (`discard`); cutout `terrain` has the injected > 0.1 Kill.
+        let cutout = post.terrain.as_ref().expect("terrain");
+        let solid = post.terrain_solid.as_ref().expect("terrain_solid");
+        let any_kill = |m: &naga::Module| {
+            m.functions.iter().any(|(_, f)| fragment_kills(f))
+                || m.entry_points.iter().any(|e| fragment_kills(&e.function))
+        };
+        assert!(!any_kill(&solid.program.as_ref().unwrap().fragment));
+        assert!(any_kill(&cutout.program.as_ref().unwrap().fragment));
+        let comp = &post.programs[2];
+        assert_eq!(
+            comp.buffer_blends,
+            [
+                (
+                    3,
+                    Some([Factor::One, Factor::Zero, Factor::One, Factor::Zero])
+                ),
+                (4, None)
+            ]
+        );
+        assert_eq!(
+            comp.scale,
+            Some(Scale {
+                scale: [0.5, 0.5],
+                offset: [0.25, 0.0],
+            })
         );
     }
 }

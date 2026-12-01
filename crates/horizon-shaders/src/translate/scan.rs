@@ -57,8 +57,8 @@ pub(super) struct Stage<'p> {
     pub(super) out_copies: Vec<String>,
     /// The stage calls `inverse`, which ours replaces, and doesn't define its own.
     pub(super) inverse: bool,
-    /// The pack's functions that take samplers: which parameters are samplers.
-    pub(super) sampler_functions: HashMap<String, Vec<bool>>,
+    /// The pack's functions that take samplers, by `(name, parameter count)`: which parameters are samplers.
+    pub(super) sampler_functions: HashMap<(String, usize), Vec<bool>>,
     /// The pack's structs: each member's type and name with its array suffix.
     pub(super) structs: HashMap<String, Vec<(String, String)>>,
     pub(super) outputs: BTreeSet<u32>,
@@ -782,19 +782,36 @@ impl<'p> Stage<'p> {
         };
         let mut params = Vec::new();
         let mut is_sampler = false;
+        let mut depth = 0usize;
+        let mut any = false;
         for &i in &words[open + 1..] {
             match self.tokens[i] {
-                "," | ")" => {
+                "(" | "[" => {
+                    depth += 1;
+                    any = true;
+                }
+                ")" if depth > 0 => depth -= 1,
+                "," if depth == 0 => {
                     params.push(is_sampler);
                     is_sampler = false;
+                    any = false;
                 }
-                t if is_sampler_type(t) => is_sampler = true,
-                _ => {}
+                ")" => {
+                    if any || !params.is_empty() {
+                        params.push(is_sampler);
+                    }
+                    break;
+                }
+                t if is_sampler_type(t) => {
+                    is_sampler = true;
+                    any = true;
+                }
+                _ => any = true,
             }
         }
         if params.iter().any(|&p| p) {
             self.sampler_functions
-                .insert(self.tokens[name].to_owned(), params);
+                .insert((self.tokens[name].to_owned(), params.len()), params);
         }
     }
 }

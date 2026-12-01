@@ -85,6 +85,8 @@ pub(super) fn upload(
 /// The stage name of `texture.<stage>.*` a program of `group` reads.
 fn stage(group: Group) -> &'static str {
     match group {
+        Group::Setup => "setup",
+        Group::Begin => "begin",
         Group::Gbuffers | Group::Translucent | Group::Shadow => "gbuffers",
         Group::Prepare => "prepare",
         Group::Deferred => "deferred",

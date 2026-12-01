@@ -21,7 +21,7 @@ use super::pack_entities::{PROGRAMS, PackEntities};
 use super::pack_images;
 use super::pack_sky::PackSky;
 use super::pack_textures;
-use super::pack_uniforms::{self, FrameUniforms, PackInputs};
+use super::pack_uniforms::{self, FrameUniforms, PackInputs, UniformType};
 
 const BUFFERS: usize = horizon_shaders::BUFFERS;
 
@@ -33,6 +33,10 @@ enum Source {
     /// `depthtex1`/`depthtex2`: depth without translucent terrain (a copy taken before it).
     Depth1,
     Noise,
+    /// Neutral LabPBR stand-ins when no pack resource pack provides them (`[128, 128, 255, 255]`
+    /// flat normal, `[0, 0, 0, 0]` dielectric zero-porosity specular).
+    Normals,
+    Specular,
     /// A 1×1 stand-in for names this slice does not provide yet.
     Dummy,
     /// `texture.<stage>.<name>`: the pack's own texture, filtered and wrapped as its
@@ -97,9 +101,12 @@ impl SamplerKind {
                 (true, false) => Self::Repeat,
                 (false, false) => Self::NearestRepeat,
             },
-            Source::Color(_) | Source::ShadowColor(_) | Source::Dummy | Source::Lightmap => {
-                Self::Linear
-            }
+            Source::Color(_)
+            | Source::ShadowColor(_)
+            | Source::Normals
+            | Source::Specular
+            | Source::Dummy
+            | Source::Lightmap => Self::Linear,
         }
     }
 
@@ -109,6 +116,48 @@ impl SamplerKind {
             Self::Nearest | Self::NearestRepeat => wgpu::SamplerBindingType::NonFiltering,
             Self::Comparison => wgpu::SamplerBindingType::Comparison,
         }
+    }
+}
+
+/// Reconciles storage image formats (e.g. `rgba32f` → `rgba16f` when Mali/Android halves
+/// 128-bit `Rgba32Float` targets) so `bindings()` and naga validation agree.
+fn reconcile_storage_formats(module: &mut naga::Module, updates: &[(u32, naga::StorageFormat)]) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut to_insert = Vec::new();
+    for (h, g) in module.global_variables.iter() {
+        let Some(b) = g.binding.as_ref().filter(|b| b.group == 0) else {
+            continue;
+        };
+        let Some(&(_, new_format)) = updates.iter().find(|&&(at, _)| at == b.binding) else {
+            continue;
+        };
+        if let naga::TypeInner::Image {
+            dim,
+            arrayed,
+            class: naga::ImageClass::Storage { access, .. },
+        } = module.types[g.ty].inner
+        {
+            to_insert.push((
+                h,
+                naga::Type {
+                    name: None,
+                    inner: naga::TypeInner::Image {
+                        dim,
+                        arrayed,
+                        class: naga::ImageClass::Storage {
+                            format: new_format,
+                            access,
+                        },
+                    },
+                },
+            ));
+        }
+    }
+    for (h, ty) in to_insert {
+        let new_ty = module.types.insert(ty, naga::Span::UNDEFINED);
+        module.global_variables[h].ty = new_ty;
     }
 }
 
@@ -418,8 +467,13 @@ struct Pass {
     layout: wgpu::BindGroupLayout,
     ubo: wgpu::Buffer,
     block: Vec<u8>,
-    /// (index into `pack_uniforms::NAMES`, declared type, offset).
-    uniforms: Vec<(Option<usize>, String, u32)>,
+    /// Last uploaded UBO bytes so unchanged passes skip `queue.write_buffer`.
+    prev_block: Vec<u8>,
+    /// Forces the initial UBO upload even if the block is all zeros.
+    ubo_dirty: bool,
+    /// (index into `pack_uniforms::NAMES`, pre-decoded type, offset).
+    uniforms: Vec<(Option<usize>, UniformType, u32)>,
+    scale: Option<horizon_shaders::Scale>,
     samplers: Vec<Binding>,
     /// (location, buffer) of each output that reaches a buffer.
     writes: Vec<(u32, usize)>,
@@ -562,10 +616,19 @@ struct ShadowCacheKey {
 
 pub struct PackPost {
     pub notes: Vec<String>,
+    /// One-shot `setup`..`setup99` passes, run once after load/resize.
+    setup: Vec<Pass>,
+    setup_ran: bool,
+    /// Per-frame `begin`..`begin99` passes before `shadow` and `prepare`.
+    begin: Vec<Pass>,
+    begin_pre: u16,
     passes: Vec<Pass>,
     /// Shadow cache for temporal reprojection.
     shadow_cache: ShadowCache,
-    /// What draws terrain (`gbuffers_terrain` or its fallback), between `prepare` and `deferred`.
+    shadow_settings_hash: u64,
+    /// What draws opaque terrain without `discard` (Early-ZS / FPK on Mali-G76).
+    terrain_solid: Option<Pass>,
+    /// What draws cutout terrain (`gbuffers_terrain` or its fallback), between `prepare` and `deferred`.
     terrain: Option<Pass>,
     /// What draws translucent terrain (`gbuffers_water` or its fallback), after `deferred`.
     water: Option<Pass>,
@@ -637,10 +700,13 @@ pub struct PackPost {
     dummy: wgpu::TextureView,
     dummy_3d: wgpu::TextureView,
     dummy_1d: wgpu::TextureView,
+    normals: wgpu::TextureView,
+    specular: wgpu::TextureView,
     /// `image.*` and `bufferObject.*`.
     images: Vec<pack_images::PackImage>,
-    /// Set 5 of programs with a geometry stage.
+    /// Set 5 of programs with a geometry stage, plus cached buffer -> BindGroup.
     indices: Option<wgpu::BindGroupLayout>,
+    indices_group: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     shadow_culling: horizon_shaders::ShadowCulling,
     gpu: Gpu,
     /// Zeros to clear images by copying, where the device has no `clear_texture`.
@@ -663,8 +729,9 @@ pub struct PackPost {
     other_clears: Vec<usize>,
     /// The blit's bindings, for the world target of this size.
     blit_group: Option<([u32; 2], wgpu::BindGroup)>,
-    /// Shows colortex0 when the pack has no `final` (OQ-5).
+    /// Shows colortex0 when the pack has no `final` (OQ-5), with cached bind groups per side.
     copy: (wgpu::RenderPipeline, wgpu::BindGroupLayout),
+    copy_groups: [Option<wgpu::BindGroup>; 2],
     uniforms: FrameUniforms,
 }
 
@@ -752,6 +819,8 @@ fn source(name: &str, shadow_space: bool, shadow_pass: bool, watershadow: bool) 
         // The hand is drawn after the pack, so `depthtex2` (without it) is `depthtex1`.
         "depthtex1" | "depthtex2" => Source::Depth1,
         "noisetex" => Source::Noise,
+        "normals" => Source::Normals,
+        "specular" => Source::Specular,
         "texture" | "gtexture" | "tex" => Source::Atlas,
         "lightmap" => Source::Lightmap,
         n => horizon_shaders::buffer_index(n).map_or(Source::Dummy, Source::Color),
@@ -981,16 +1050,12 @@ fn attach(
 /// camera's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TerrainList {
+    SolidOpaque,
+    SolidCutout,
     Solid,
     Translucent,
     ShadowSolid,
     ShadowTranslucent,
-}
-
-impl TerrainList {
-    fn translucent(self) -> bool {
-        matches!(self, Self::Translucent | Self::ShadowTranslucent)
-    }
 }
 
 /// Draws the game's terrain of one list into a pass; calls its third argument with each arena
@@ -1001,7 +1066,7 @@ pub(super) type TerrainDraw<'a> = dyn FnMut(
         &mut wgpu::RenderPass<'_>,
         TerrainList,
         &dyn Fn(&mut wgpu::RenderPass<'_>, u32),
-        Option<(u32, u32, &wgpu::BindGroupLayout)>,
+        Option<(u32, u32, Option<&wgpu::BindGroup>)>,
     ) + 'a;
 
 /// What the shadow camera sees of the terrain, for the game's draw lists: its view and
@@ -1092,6 +1157,9 @@ struct Resources<'a> {
     gpu: Gpu,
     /// The buffers whose format can be bound as an image.
     storable: u16,
+    nearest: u16,
+    shadow_nearest: [bool; 2],
+    shadow_color_nearest: [bool; 2],
 }
 
 /// A program's bind group layout (its uniform block, samplers and images) and how each sampler
@@ -1115,6 +1183,7 @@ fn bindings(
     u16,
     u16,
     Vec<(u32, Image)>,
+    Vec<(u32, naga::StorageFormat)>,
 )> {
     let textures = pack.textures;
     if let Some(b) = interface.buffers.iter().find(|&&b| !pack.buffers.has(b)) {
@@ -1255,7 +1324,16 @@ fn bindings(
                 (src, sample_type, dimension)
             }
         };
-        let filtering = sample_type == float;
+        let nearest_override = match src {
+            Source::Color(n) if group.shadow() => {
+                pack.shadow_color_nearest.get(n).copied().unwrap_or(false)
+            }
+            Source::Color(n) => pack.nearest & 1 << n != 0,
+            Source::ShadowColor(n) => pack.shadow_color_nearest.get(n).copied().unwrap_or(false),
+            Source::ShadowDepth(n, false) => pack.shadow_nearest.get(n).copied().unwrap_or(false),
+            _ => false,
+        };
+        let filtering = sample_type == float && !nearest_override;
         match src {
             Source::Color(n) => reads |= 1 << n,
             Source::ShadowColor(n) => shadow_reads |= 1 << n,
@@ -1280,6 +1358,7 @@ fn bindings(
         });
     }
     let mut images = Vec::new();
+    let mut image_reformats = Vec::new();
     for i in &interface.images {
         let buffer = i
             .name
@@ -1311,11 +1390,17 @@ fn bindings(
                 return None;
             }
         };
-        let Some(format) = image_format(&i.format) else {
+        let Some(mut format) = image_format(&i.format) else {
             notes.push(format!("{name}: `{}` has format {}", i.name, i.format));
             return None;
         };
-        if actual != format {
+        if format == wgpu::TextureFormat::Rgba32Float && actual == wgpu::TextureFormat::Rgba16Float
+        {
+            // Android/Mali drops 128-bit `Rgba32Float` targets to 64-bit `Rgba16Float`; match the
+            // declared storage format in Naga so packs using `rgba32f` images keep working.
+            format = wgpu::TextureFormat::Rgba16Float;
+            image_reformats.push((i.binding, naga::StorageFormat::Rgba16Float));
+        } else if actual != format {
             notes.push(format!(
                 "{name}: `{}` is {} but its texture is {actual:?}",
                 i.name, i.format
@@ -1354,7 +1439,15 @@ fn bindings(
         });
         images.push((i.binding, target));
     }
-    Some((entries, samplers, slots, reads, shadow_reads, images))
+    Some((
+        entries,
+        samplers,
+        slots,
+        reads,
+        shadow_reads,
+        images,
+        image_reformats,
+    ))
 }
 
 /// The wgpu format of an image's format qualifier.
@@ -1449,7 +1542,7 @@ fn build_pass(
         ));
         return None;
     }
-    let (mut entries, samplers, slots, reads, shadow_reads, images) = bindings(
+    let (mut entries, samplers, slots, reads, shadow_reads, images, image_reformats) = bindings(
         features, interface, &p.name, p.group, &p.buffers, geometry, formats, shadow, notes, pack,
     )?;
     let final_pass = p.group == Group::Final;
@@ -1464,14 +1557,30 @@ fn build_pass(
         if targets.len() <= l {
             targets.resize(l + 1, None);
         }
+        let blend_for = |b: usize| {
+            p.buffer_blends
+                .iter()
+                .rev()
+                .find(|&&(id, _)| id as usize == b)
+                .map_or(p.blend, |&(_, ov)| ov)
+        };
         if final_pass {
             if location == 0 {
-                targets[0] = target(screen);
+                let mut state = target(screen);
+                if let (Some(t), Some(b)) = (&mut state, p.blend)
+                    && screen
+                        .guaranteed_format_features(features)
+                        .flags
+                        .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
+                {
+                    t.blend = Some(blend_state(b));
+                }
+                targets[0] = state;
             }
         } else if let Some(&buffer) = p.buffers.get(l) {
             let format = formats[buffer as usize];
             let mut state = target(format);
-            if let (Some(t), Some(b)) = (&mut state, p.blend)
+            if let (Some(t), Some(b)) = (&mut state, blend_for(buffer as usize))
                 && format
                     .guaranteed_format_features(features)
                     .flags
@@ -1593,6 +1702,7 @@ fn build_pass(
         });
         let module = |mut m: naga::Module, is_frag: bool| {
             share_samplers(&mut m, &slots);
+            reconcile_storage_formats(&mut m, &image_reformats);
             if is_frag {
                 trim_fragment_outputs(&mut m, &targets);
             }
@@ -1688,11 +1798,14 @@ fn build_pass(
             mapped_at_creation: false,
         }),
         block: vec![0; interface.uniform_size as usize],
+        prev_block: vec![0; interface.uniform_size as usize],
+        ubo_dirty: true,
         uniforms: interface
             .uniforms
             .iter()
-            .map(|u| (index(&u.name), u.ty.clone(), u.offset))
+            .map(|u| (index(&u.name), UniformType::parse(&u.ty), u.offset))
             .collect(),
+        scale: p.scale,
         name: p.name,
         group: p.group,
         pipeline: Pipeline::Render(pipeline),
@@ -1754,7 +1867,7 @@ fn build_compute(
         })
     };
     let interface = &c.interface;
-    let (entries, samplers, slots, reads, shadow_reads, images) = bindings(
+    let (entries, samplers, slots, reads, shadow_reads, images, image_reformats) = bindings(
         device.features(),
         interface,
         &name,
@@ -1787,6 +1900,7 @@ fn build_compute(
         });
         let mut module = c.module;
         share_samplers(&mut module, &slots);
+        reconcile_storage_formats(&mut module, &image_reformats);
         if let Some(slot) = buffers_group {
             remap_bind_group(&mut module, 4, slot);
         }
@@ -1822,11 +1936,14 @@ fn build_compute(
             mapped_at_creation: false,
         }),
         block: vec![0; interface.uniform_size as usize],
+        prev_block: vec![0; interface.uniform_size as usize],
+        ubo_dirty: true,
         uniforms: interface
             .uniforms
             .iter()
-            .map(|u| (index(&u.name), u.ty.clone(), u.offset))
+            .map(|u| (index(&u.name), UniformType::parse(&u.ty), u.offset))
             .collect(),
+        scale: None,
         name,
         group,
         pipeline: Pipeline::Compute {
@@ -1872,9 +1989,12 @@ impl PackPost {
         world: World<'_>,
     ) -> Self {
         let features = device.features();
+        let info = adapter.get_info();
+        let mali = crate::device_tier::mali_profile(info.vendor, &info.name);
+        let halve_rgba32f = cfg!(target_os = "android") || mali.is_mali;
         let mut formats: [wgpu::TextureFormat; BUFFERS] =
             std::array::from_fn(|i| texture_format(post.config.buffers[i].format, features));
-        if cfg!(target_os = "android") {
+        if halve_rgba32f {
             for f in &mut formats {
                 if *f == wgpu::TextureFormat::Rgba32Float {
                     *f = wgpu::TextureFormat::Rgba16Float;
@@ -1917,7 +2037,14 @@ impl PackPost {
         // The shadow buffers' formats when the shadow pass runs; their programs see them as
         // buffers 0 and 1.
         let shadow_formats: Option<[wgpu::TextureFormat; 2]> = post.shadow_pass.then(|| {
-            std::array::from_fn(|n| texture_format(shadow_config.colors[n].format, features))
+            std::array::from_fn(|n| {
+                let f = texture_format(shadow_config.colors[n].format, features);
+                if halve_rgba32f && f == wgpu::TextureFormat::Rgba32Float {
+                    wgpu::TextureFormat::Rgba16Float
+                } else {
+                    f
+                }
+            })
         });
         let shadow_space: [wgpu::TextureFormat; BUFFERS] = std::array::from_fn(|i| {
             shadow_formats
@@ -1980,6 +2107,11 @@ impl PackPost {
                 }],
             })
         });
+        let nearest = (0..BUFFERS)
+            .filter(|&i| post.config.buffers[i].nearest)
+            .fold(0u16, |m, i| m | 1 << i);
+        let shadow_nearest = shadow_config.nearest;
+        let shadow_color_nearest = shadow_config.colors.each_ref().map(|b| b.nearest);
         let pack = Resources {
             textures: &textures,
             images: &images,
@@ -1988,6 +2120,9 @@ impl PackPost {
             indices: indices.as_ref(),
             gpu,
             storable,
+            nearest,
+            shadow_nearest,
+            shadow_color_nearest,
         };
         let mut build = |mut p: horizon_shaders::PostProgram, geometry: Option<&Geometry<'_>>| {
             let in_shadow = p.group.shadow();
@@ -2084,6 +2219,10 @@ impl PackPost {
             ids: block_ids.as_ref().map(|i| &i.0),
             cull: g.cull,
         });
+        let terrain_solid = post
+            .terrain_solid
+            .zip(terrain_geometry.as_ref())
+            .and_then(|(p, g)| build(p, Some(g)));
         let terrain = post
             .terrain
             .zip(terrain_geometry.as_ref())
@@ -2217,12 +2356,21 @@ impl PackPost {
             .and_then(|(p, g)| build(p, Some(g)));
         // Developers' aid: `HORIZON_SHADER_PACK_SKIP=composite,final` leaves programs out.
         let skip = std::env::var("HORIZON_SHADER_PACK_SKIP").unwrap_or_default();
-        let passes: Vec<Pass> = post
+        let mut setup = Vec::new();
+        let mut begin = Vec::new();
+        let mut passes = Vec::new();
+        for p in post
             .programs
             .into_iter()
             .filter(|p| !skip.split(',').any(|s| s == p.name))
             .filter_map(|p| build(p, None))
-            .collect();
+        {
+            match p.group {
+                Group::Setup => setup.push(p),
+                Group::Begin => begin.push(p),
+                _ => passes.push(p),
+            }
+        }
         let shadow_comp: Vec<Pass> = post
             .shadow_comp
             .into_iter()
@@ -2231,6 +2379,11 @@ impl PackPost {
             .collect();
         if let Some(t) = &terrain {
             notes.push(format!("terrain draws with {}", t.name));
+        }
+        if let Some(ts) = &terrain_solid
+            && terrain.as_ref().is_none_or(|t| t.name != ts.name)
+        {
+            notes.push(format!("opaque terrain draws with {}", ts.name));
         }
         for (part, pass) in [
             ("terrain", &shadow_terrain),
@@ -2300,9 +2453,12 @@ impl PackPost {
                 .chain(weather.iter().take(1).flatten())
                 .any(|p| p.samplers.iter().any(|s| s.source == Source::Depth1));
         let every_pass = || {
-            (passes
+            (setup
                 .iter()
+                .chain(&begin)
+                .chain(&passes)
                 .chain(&shadow_comp)
+                .chain(&terrain_solid)
                 .chain(&terrain)
                 .chain(&water))
             .chain(shadow_terrain.iter().chain(&shadow_water))
@@ -2343,17 +2499,23 @@ impl PackPost {
             let bit = 1u16 << b;
             let touched = |p: &&Pass| (p.reads | p.flip | p.written) & bit != 0;
             // Gbuffers passes cover part of their targets: a clear is needed if they touch it.
-            let first = sky
+            let first = begin
                 .iter()
-                .flat_map(|s| s.basic.iter().chain(&s.textured))
-                .chain(&terrain)
-                .chain(entities.iter().flat_map(|e| e.passes.iter().flatten()))
-                .chain(&clouds)
-                .chain(&water)
-                .chain(weather.iter().take(1).flatten())
-                .chain(hand.iter().map(|h| &h.0))
                 .find(touched)
-                .map(|_| true)
+                .map(|p| p.reads & bit != 0 || p.written & bit == 0)
+                .or_else(|| {
+                    sky.iter()
+                        .flat_map(|s| s.basic.iter().chain(&s.textured))
+                        .chain(&terrain_solid)
+                        .chain(&terrain)
+                        .chain(entities.iter().flat_map(|e| e.passes.iter().flatten()))
+                        .chain(&clouds)
+                        .chain(&water)
+                        .chain(weather.iter().take(1).flatten())
+                        .chain(hand.iter().map(|h| &h.0))
+                        .find(touched)
+                        .map(|_| true)
+                })
                 .or_else(|| {
                     let p = passes.iter().find(touched)?;
                     Some(p.reads & bit != 0 || p.written & bit == 0)
@@ -2363,7 +2525,8 @@ impl PackPost {
             }
         }
         // Terrain tests against the world's depth (entities...), so the blit copies it then.
-        let blit_depth = terrain.is_some()
+        let blit_depth = terrain_solid.is_some()
+            || terrain.is_some()
             || water.is_some()
             || sky.is_some()
             || entities.as_ref().is_some_and(Entities::drawn)
@@ -2462,10 +2625,49 @@ impl PackPost {
                 )
             });
         }
+        let shadow_settings_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            shadow_config.resolution.hash(&mut hasher);
+            shadow_config.distance.to_bits().hash(&mut hasher);
+            shadow_config.render_mul.to_bits().hash(&mut hasher);
+            shadow_config.interval.to_bits().hash(&mut hasher);
+            shadow_config.sun_path_rotation.to_bits().hash(&mut hasher);
+            shadow_config.fov.map(|f| f.to_bits()).hash(&mut hasher);
+            shadow_config.near.to_bits().hash(&mut hasher);
+            shadow_config.far.to_bits().hash(&mut hasher);
+            for hf in &shadow_config.hardware_filtering {
+                hf.hash(&mut hasher);
+            }
+            for nr in &shadow_config.nearest {
+                nr.hash(&mut hasher);
+            }
+            for color in &shadow_config.colors {
+                format!("{:?}", color.format).hash(&mut hasher);
+                color.clear.hash(&mut hasher);
+                if let Some(cc) = color.clear_color {
+                    for c in cc {
+                        c.to_bits().hash(&mut hasher);
+                    }
+                }
+                color.mipmap.hash(&mut hasher);
+                color.nearest.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
         let white = [255u8; 4];
+        let flat_normal = [128u8, 128, 255, 255];
+        let zero = [0u8; 4];
+        let center_halflife = post.config.center_depth_halflife;
         Self {
             notes,
+            setup,
+            setup_ran: false,
+            begin,
+            begin_pre: mask(&post.begin_pre),
             passes,
+            shadow_settings_hash,
+            terrain_solid,
             terrain,
             water,
             sky,
@@ -2514,6 +2716,14 @@ impl PackPost {
                 .cloned()
                 .unwrap_or_else(|| noise(device, queue)),
             dummy: texture(device, queue, "Shader pack stand-in", 1, &white),
+            normals: texture(
+                device,
+                queue,
+                "Shader pack normals stand-in",
+                1,
+                &flat_normal,
+            ),
+            specular: texture(device, queue, "Shader pack specular stand-in", 1, &zero),
             images: {
                 let mut images = images;
                 for (k, image) in images.iter_mut().enumerate() {
@@ -2524,6 +2734,7 @@ impl PackPost {
             },
             buffers,
             indices,
+            indices_group: None,
             shadow_culling: post.shadow_culling,
             gpu,
             zeros: None,
@@ -2600,10 +2811,12 @@ impl PackPost {
             nearest_repeat: sampler(device, wgpu::FilterMode::Nearest, wgpu::AddressMode::Repeat),
             blit,
             copy,
+            copy_groups: [None, None],
             uniforms: {
                 let mut u = FrameUniforms::default();
                 u.atlas = world.atlas.map_or([0; 2], |a| a.1);
                 u.shadow = shadow_config;
+                u.center_depth_halflife = center_halflife;
                 u
             },
             shadow_cache: Default::default(),
@@ -2649,13 +2862,15 @@ impl PackPost {
         let head: &[u8] = bytemuck::cast_slice(&ours);
         let n = head.len().min(pass.block.len());
         pass.block[..n].copy_from_slice(&head[..n]);
-        for (index, ty, offset) in &pass.uniforms {
+        for &(index, ty, offset) in &pass.uniforms {
             if let Some(v) = index.and_then(|i| self.uniforms.values.get(i)) {
-                v.write(ty, &mut pass.block, *offset as usize);
+                v.write_typed(ty, &mut pass.block, offset as usize);
             }
         }
-        if !pass.block.is_empty() {
+        if !pass.block.is_empty() && (pass.ubo_dirty || pass.block != pass.prev_block) {
             queue.write_buffer(&pass.ubo, 0, &pass.block);
+            pass.prev_block.copy_from_slice(&pass.block);
+            pass.ubo_dirty = false;
         }
         let targets = self.targets.as_ref().expect("resized");
         let shadow = self.shadow_targets.as_ref();
@@ -2720,6 +2935,8 @@ impl PackPost {
                         _ => &targets.depth,
                     },
                     Source::Noise => &self.noise,
+                    Source::Normals => &self.normals,
+                    Source::Specular => &self.specular,
                     Source::Dummy if s.dimension == wgpu::TextureViewDimension::D3 => {
                         &self.dummy_3d
                     }
@@ -2899,7 +3116,8 @@ impl PackPost {
         draw: &mut TerrainDraw<'_>,
     ) {
         let slot = match list {
-            TerrainList::Solid => &mut self.terrain,
+            TerrainList::SolidOpaque => &mut self.terrain_solid,
+            TerrainList::SolidCutout | TerrainList::Solid => &mut self.terrain,
             TerrainList::Translucent => &mut self.water,
             TerrainList::ShadowSolid => &mut self.shadow_terrain,
             TerrainList::ShadowTranslucent => &mut self.shadow_water,
@@ -2907,7 +3125,6 @@ impl PackPost {
         let Some(mut pass) = slot.take() else {
             return;
         };
-        let translucent = list.translucent();
         if list == TerrainList::Translucent
             && let Some(t) = &self.targets
             && let Some((copy, _)) = &t.depth1
@@ -2929,10 +3146,14 @@ impl PackPost {
                 rp.set_bind_group(slot, g, &[]);
             }
             if pass.draw {
-                let stage = if translucent {
-                    "TERRAIN_TRANSLUCENT"
-                } else {
-                    "TERRAIN_SOLID"
+                let stage = match list {
+                    TerrainList::Translucent | TerrainList::ShadowTranslucent => {
+                        "TERRAIN_TRANSLUCENT"
+                    }
+                    TerrainList::SolidCutout => "TERRAIN_CUTOUT",
+                    TerrainList::SolidOpaque | TerrainList::Solid | TerrainList::ShadowSolid => {
+                        "TERRAIN_SOLID"
+                    }
                 };
                 self.draws.bind(&mut rp, stage);
             }
@@ -2950,19 +3171,24 @@ impl PackPost {
                     rp.set_bind_group(3, group, &[]);
                 }
             };
-            let geometry = self
-                .indices
-                .as_ref()
-                .zip(pass.indices_group)
+            let geometry = pass
+                .indices_group
                 .filter(|_| pass.geometry > 0)
-                .map(|(indices, group_slot)| (pass.geometry, group_slot, indices));
+                .map(|group_slot| {
+                    (
+                        pass.geometry,
+                        group_slot,
+                        self.indices_group.as_ref().map(|(_, g)| g),
+                    )
+                });
             draw(&mut rp, list, &page, geometry);
         }
         if !pass.group.shadow() {
             self.mips_valid &= !pass.written;
         }
         *match list {
-            TerrainList::Solid => &mut self.terrain,
+            TerrainList::SolidOpaque => &mut self.terrain_solid,
+            TerrainList::SolidCutout | TerrainList::Solid => &mut self.terrain,
             TerrainList::Translucent => &mut self.water,
             TerrainList::ShadowSolid => &mut self.shadow_terrain,
             TerrainList::ShadowTranslucent => &mut self.shadow_water,
@@ -3174,6 +3400,7 @@ impl PackPost {
     }
 
     /// The sky, when it shows, then terrain, entities and block entities.
+    #[allow(clippy::too_many_arguments)]
     fn draw_opaque(
         &mut self,
         device: &wgpu::Device,
@@ -3181,12 +3408,32 @@ impl PackPost {
         encoder: &mut wgpu::CommandEncoder,
         size: [u32; 2],
         frame: &super::Frame,
+        split_terrain: bool,
         terrain: &mut TerrainDraw<'_>,
     ) {
         if super::sky_visible(frame) {
             self.draw_sky(device, queue, encoder, size, frame);
         }
-        self.draw_terrain(device, queue, encoder, size, TerrainList::Solid, terrain);
+        if split_terrain && self.terrain_solid.is_some() {
+            self.draw_terrain(
+                device,
+                queue,
+                encoder,
+                size,
+                TerrainList::SolidOpaque,
+                terrain,
+            );
+            self.draw_terrain(
+                device,
+                queue,
+                encoder,
+                size,
+                TerrainList::SolidCutout,
+                terrain,
+            );
+        } else {
+            self.draw_terrain(device, queue, encoder, size, TerrainList::Solid, terrain);
+        }
         self.draw_entities(device, queue, encoder, size, false);
         self.draw_clouds(device, queue, encoder, size);
         self.draw_hand(device, queue, encoder, size, frame);
@@ -3410,7 +3657,12 @@ impl PackPost {
 
     /// Whether the pack draws terrain itself.
     pub fn has_terrain(&self) -> bool {
-        self.terrain.is_some()
+        self.terrain.is_some() || self.terrain_solid.is_some()
+    }
+
+    /// Whether the pack provides a dedicated no-`discard` opaque terrain pass for Early-ZS.
+    pub fn has_solid_terrain(&self) -> bool {
+        self.terrain_solid.is_some()
     }
 
     /// Whether the pack draws the sky (disc, sunset, stars, void) itself.
@@ -3437,12 +3689,20 @@ impl PackPost {
 
     /// The names of the programs that run, in order.
     pub fn programs(&self) -> Vec<&str> {
-        self.passes.iter().map(|p| p.name.as_str()).collect()
+        self.setup
+            .iter()
+            .chain(&self.begin)
+            .chain(&self.passes)
+            .map(|p| p.name.as_str())
+            .collect()
     }
 
     /// Whether any pass (composite, gbuffers, shadow, or compute) is active.
     pub fn has_any_pass(&self) -> bool {
-        !self.passes.is_empty()
+        !self.setup.is_empty()
+            || !self.begin.is_empty()
+            || !self.passes.is_empty()
+            || self.terrain_solid.is_some()
             || self.terrain.is_some()
             || self.water.is_some()
             || self.sky.is_some()
@@ -3466,9 +3726,13 @@ impl PackPost {
             .entities
             .iter_mut()
             .flat_map(|e| e.passes.iter_mut().chain(&mut e.shadow).flatten());
+        self.copy_groups = [None, None];
         let passes = self
-            .passes
+            .setup
             .iter_mut()
+            .chain(&mut self.begin)
+            .chain(&mut self.passes)
+            .chain(&mut self.terrain_solid)
             .chain(&mut self.terrain)
             .chain(&mut self.water)
             .chain(sky)
@@ -3626,6 +3890,7 @@ impl PackPost {
             depth1,
             mips,
         });
+        self.setup_ran = false;
         self.forget_groups();
     }
 
@@ -3773,31 +4038,7 @@ impl PackPost {
             Some(at)
         };
 
-        // Hash the shadow settings that affect the shadow map.
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        shadow.resolution.hash(&mut hasher);
-        shadow.distance.to_bits().hash(&mut hasher);
-        shadow.render_mul.to_bits().hash(&mut hasher);
-        shadow.interval.to_bits().hash(&mut hasher);
-        shadow.sun_path_rotation.to_bits().hash(&mut hasher);
-        shadow.fov.map(|f| f.to_bits()).hash(&mut hasher);
-        shadow.near.to_bits().hash(&mut hasher);
-        shadow.far.to_bits().hash(&mut hasher);
-        for hf in &shadow.hardware_filtering {
-            hf.hash(&mut hasher);
-        }
-        for color in &shadow.colors {
-            format!("{:?}", color.format).hash(&mut hasher);
-            color.clear.hash(&mut hasher);
-            if let Some(cc) = color.clear_color {
-                for c in cc {
-                    c.to_bits().hash(&mut hasher);
-                }
-            }
-            color.mipmap.hash(&mut hasher);
-        }
-        let shadow_settings_hash = hasher.finish();
+        let shadow_settings_hash = self.shadow_settings_hash;
         let shadow_uniforms_hash = self.shadow_uniforms_hash();
 
         ShadowCacheKey {
@@ -3868,10 +4109,27 @@ impl PackPost {
         size: [u32; 2],
         window: [u32; 2],
         pages: &[(u32, wgpu::Buffer)],
-        _flat_indices: Option<&wgpu::Buffer>,
+        flat_indices: Option<&wgpu::Buffer>,
+        split_terrain: bool,
         terrain: &mut TerrainDraw<'_>,
     ) {
         self.resize(device, size);
+        if let (Some(layout), Some(indices)) = (&self.indices, flat_indices)
+            && self
+                .indices_group
+                .as_ref()
+                .is_none_or(|(b, _)| b != indices)
+        {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Shader pack geometry indices"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: indices.as_entire_binding(),
+                }],
+            });
+            self.indices_group = Some((indices.clone(), group));
+        }
         if let Some((layout, ids)) = self
             .block_ids
             .as_ref()
@@ -3924,6 +4182,45 @@ impl PackPost {
             self.gpu.clear,
             &mut self.zeros,
         );
+        // Overwritten whole: clearing lets a tiled GPU skip loading the old content.
+        let overwrite = wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: wgpu::StoreOp::Store,
+        };
+        // Image-only sink passes discard their empty colour attachment instead of flushing tile
+        // memory to DRAM on Mali/Adreno TBDR GPUs.
+        let discard_sink = wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: wgpu::StoreOp::Discard,
+        };
+        if !self.setup_ran && !self.setup.is_empty() {
+            self.setup_ran = true;
+            let mut setup = std::mem::take(&mut self.setup);
+            self.run_fullscreen_passes(
+                device,
+                queue,
+                encoder,
+                &mut setup,
+                size,
+                overwrite,
+                discard_sink,
+            );
+            self.setup = setup;
+        }
+        if !self.begin.is_empty() {
+            self.main ^= self.begin_pre;
+            let mut begin = std::mem::take(&mut self.begin);
+            self.run_fullscreen_passes(
+                device,
+                queue,
+                encoder,
+                &mut begin,
+                size,
+                overwrite,
+                discard_sink,
+            );
+            self.begin = begin;
+        }
         self.run_shadow(device, queue, encoder, terrain, frame);
         let Some(targets) = &self.targets else { return };
         let main = |m: u16, i: usize| usize::from(m & 1 << i != 0);
@@ -3959,11 +4256,6 @@ impl PackPost {
                 }),
                 store: wgpu::StoreOp::Store,
             }
-        };
-        // Overwritten whole: clearing lets a tiled GPU skip loading the old content.
-        let overwrite = wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-            store: wgpu::StoreOp::Store,
         };
         // Attachments of a pass share a size.
         let mut by_size: Vec<([u32; 2], Vec<usize>)> = Vec::new();
@@ -4046,7 +4338,8 @@ impl PackPost {
         let mut passes = std::mem::take(&mut self.passes);
         let mut seen = (false, false);
         let mut shown = false;
-        let mut terrain_drawn = self.terrain.is_none()
+        let mut terrain_drawn = self.terrain_solid.is_none()
+            && self.terrain.is_none()
             && self.sky.is_none()
             && !self.entities.as_ref().is_some_and(Entities::drawn)
             && self.clouds.is_none()
@@ -4061,7 +4354,7 @@ impl PackPost {
         for pass in &mut passes {
             if !terrain_drawn && pass.group != Group::Prepare {
                 terrain_drawn = true;
-                self.draw_opaque(device, queue, encoder, size, frame, terrain);
+                self.draw_opaque(device, queue, encoder, size, frame, split_terrain, terrain);
             }
             if !water_drawn && matches!(pass.group, Group::Composite | Group::Final) {
                 water_drawn = true;
@@ -4075,72 +4368,26 @@ impl PackPost {
                 seen.1 = true;
                 self.main ^= self.composite_pre;
             }
-            let mut compute = std::mem::take(&mut pass.compute);
-            for c in &mut compute {
-                self.dispatch(device, queue, encoder, c, size);
-            }
-            pass.compute = compute;
-            if matches!(pass.pipeline, Pipeline::Compute { .. }) {
-                self.dispatch(device, queue, encoder, pass, size);
-                continue;
-            }
-            let stale = pass.mipmaps & self.mipped & !self.mips_valid;
-            for b in (0..BUFFERS).filter(|b| stale & 1 << b != 0) {
-                self.mipmap(encoder, b);
-            }
-            self.mips_valid |= stale;
-            let final_pass = pass.group == Group::Final;
-            // A pass writing buffers of a size of their own draws at that size (they share it).
-            let out = match pass.writes.first() {
-                _ if final_pass => window,
-                Some(&(_, b)) => self.targets.as_ref().map_or(size, |t| t.sizes[b]),
-                None => size,
-            };
-            let group = self.bind(device, queue, encoder, pass, out);
-            let targets = self.targets.as_ref().expect("resized");
-            let view = |i: usize| {
-                targets.color[i]
-                    .as_ref()
-                    .map(|t| &t[usize::from(self.main & 1 << i == 0)])
-            };
-            let mut attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = Vec::new();
-            if final_pass {
-                attachments.push(attach(screen, overwrite));
+            let out = if pass.group == Group::Final {
                 shown = true;
-            } else if pass.sink {
-                attachments.push(attach(&targets.sink, overwrite));
+                window
             } else {
-                for &(location, buffer) in &pass.writes {
-                    let l = location as usize;
-                    if attachments.len() <= l {
-                        attachments.resize(l + 1, None);
-                    }
-                    attachments[l] = view(buffer).and_then(|v| attach(v, overwrite));
-                }
-            }
-            {
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(&pass.name),
-                    color_attachments: &attachments,
-                    timestamp_writes: self.timing.as_mut().and_then(|t| t.writes(&pass.name)),
-                    ..Default::default()
-                });
-                rp.set_pipeline(pass.render());
-                rp.set_bind_group(0, &group, &[]);
-                if pass.buffers
-                    && let (Some(slot), Some(g)) =
-                        (pass.buffers_group.filter(|&s| s > 0), &self.buffers.group)
-                {
-                    rp.set_bind_group(slot, g, &[]);
-                }
-                rp.draw(0..6, 0..1);
-            }
-            self.main ^= pass.flip;
-            self.mips_valid &= !pass.written;
+                size
+            };
+            self.run_one_pass(
+                device,
+                queue,
+                encoder,
+                pass,
+                out,
+                (pass.group == Group::Final).then_some(screen),
+                overwrite,
+                discard_sink,
+            );
         }
         self.passes = passes;
         if !terrain_drawn {
-            self.draw_opaque(device, queue, encoder, size, frame, terrain);
+            self.draw_opaque(device, queue, encoder, size, frame, split_terrain, terrain);
         }
         if !water_drawn {
             self.draw_translucent(device, queue, encoder, size, terrain);
@@ -4152,31 +4399,143 @@ impl PackPost {
                 .map(|t| &t[main(m, i) ^ usize::from(alt)])
         };
         if !shown {
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Shader pack colortex0"),
-                layout: &self.copy.1,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            view(self.main, 0, false).expect("colortex0"),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.linear),
-                    },
-                ],
-            });
+            let side = main(self.main, 0);
+            if self.copy_groups[side].is_none() {
+                self.copy_groups[side] =
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Shader pack colortex0"),
+                        layout: &self.copy.1,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(
+                                    view(self.main, 0, false).expect("colortex0"),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&self.linear),
+                            },
+                        ],
+                    }));
+            }
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Shader pack colortex0"),
                 color_attachments: &[attach(screen, overwrite)],
                 ..Default::default()
             });
             rp.set_pipeline(&self.copy.0);
-            rp.set_bind_group(0, &group, &[]);
+            rp.set_bind_group(0, self.copy_groups[side].as_ref(), &[]);
             rp.draw(0..3, 0..1);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fullscreen_passes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        passes: &mut [Pass],
+        size: [u32; 2],
+        overwrite: wgpu::Operations<wgpu::Color>,
+        discard_sink: wgpu::Operations<wgpu::Color>,
+    ) {
+        for pass in passes {
+            self.run_one_pass(
+                device,
+                queue,
+                encoder,
+                pass,
+                size,
+                None,
+                overwrite,
+                discard_sink,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_one_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pass: &mut Pass,
+        size: [u32; 2],
+        screen: Option<&wgpu::TextureView>,
+        overwrite: wgpu::Operations<wgpu::Color>,
+        discard_sink: wgpu::Operations<wgpu::Color>,
+    ) {
+        let mut compute = std::mem::take(&mut pass.compute);
+        for c in &mut compute {
+            self.dispatch(device, queue, encoder, c, size);
+        }
+        pass.compute = compute;
+        if matches!(pass.pipeline, Pipeline::Compute { .. }) {
+            self.dispatch(device, queue, encoder, pass, size);
+            return;
+        }
+        let stale = pass.mipmaps & self.mipped & !self.mips_valid;
+        for b in (0..BUFFERS).filter(|b| stale & 1 << b != 0) {
+            self.mipmap(encoder, b);
+        }
+        self.mips_valid |= stale;
+        let final_pass = screen.is_some();
+        let out = match pass.writes.first() {
+            _ if final_pass => size,
+            Some(&(_, b)) => self.targets.as_ref().map_or(size, |t| t.sizes[b]),
+            None => size,
+        };
+        let group = self.bind(device, queue, encoder, pass, out);
+        let targets = self.targets.as_ref().expect("resized");
+        let view = |i: usize| {
+            targets.color[i]
+                .as_ref()
+                .map(|t| &t[usize::from(self.main & 1 << i == 0)])
+        };
+        let mut attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = Vec::new();
+        if let Some(screen) = screen {
+            attachments.push(attach(screen, overwrite));
+        } else if pass.sink {
+            attachments.push(attach(&targets.sink, discard_sink));
+        } else {
+            for &(location, buffer) in &pass.writes {
+                let l = location as usize;
+                if attachments.len() <= l {
+                    attachments.resize(l + 1, None);
+                }
+                attachments[l] = view(buffer).and_then(|v| attach(v, overwrite));
+            }
+        }
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(&pass.name),
+                color_attachments: &attachments,
+                timestamp_writes: self.timing.as_mut().and_then(|t| t.writes(&pass.name)),
+                ..Default::default()
+            });
+            if let Some(scale) = pass.scale {
+                let [vx, vy, vw, vh] = scale.viewport(out);
+                let sx = (vx as u32).min(out[0].saturating_sub(1));
+                let sy = (vy as u32).min(out[1].saturating_sub(1));
+                let sw = (vw as u32).clamp(1, out[0].saturating_sub(sx));
+                let sh = (vh as u32).clamp(1, out[1].saturating_sub(sy));
+                rp.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                rp.set_scissor_rect(sx, sy, sw, sh);
+            }
+            rp.set_pipeline(pass.render());
+            rp.set_bind_group(0, &group, &[]);
+            if pass.buffers
+                && let (Some(slot), Some(g)) =
+                    (pass.buffers_group.filter(|&s| s > 0), &self.buffers.group)
+            {
+                rp.set_bind_group(slot, g, &[]);
+            }
+            rp.draw(0..6, 0..1);
+        }
+        self.main ^= pass.flip;
+        self.mips_valid &= !pass.written;
     }
 }
 
@@ -4312,6 +4671,8 @@ mod tests {
         assert!(main("gdepthtex") == Source::Depth);
         assert!(main("depthtex2") == Source::Depth1);
         assert!(main("noisetex") == Source::Noise);
+        assert!(main("normals") == Source::Normals);
+        assert!(main("specular") == Source::Specular);
         // Without the shadow pass, the shadow buffers are stand-ins.
         assert!(main("shadowcolor0") == Source::Dummy);
         assert!(main("shadowtex0") == Source::Dummy);
@@ -4324,5 +4685,34 @@ mod tests {
         assert!(source("shadow", false, true, true) == Source::ShadowDepth(1, false));
         assert!(source("watershadow", false, true, true) == Source::ShadowDepth(0, false));
         assert!(source("shadowtex1HW", false, true, false) == Source::ShadowDepth(1, true));
+    }
+
+    #[test]
+    fn storage_images_reconcile_rgba32f_to_rgba16f() {
+        let mut module = naga::front::wgsl::parse_str(
+            "@group(0) @binding(1) var colorimg0: texture_storage_2d<rgba32float, write>;
+             @compute @workgroup_size(1) fn main() {
+                 textureStore(colorimg0, vec2<i32>(0), vec4<f32>(1.0));
+             }
+",
+        )
+        .unwrap();
+        reconcile_storage_formats(&mut module, &[(1, naga::StorageFormat::Rgba16Float)]);
+        let (_, g) = module.global_variables.iter().next().unwrap();
+        assert!(matches!(
+            module.types[g.ty].inner,
+            naga::TypeInner::Image {
+                class: naga::ImageClass::Storage {
+                    format: naga::StorageFormat::Rgba16Float,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(
+            naga::valid::Validator::new(Default::default(), Default::default())
+                .validate(&module)
+                .is_ok()
+        );
     }
 }

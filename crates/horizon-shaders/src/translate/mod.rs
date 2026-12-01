@@ -220,8 +220,9 @@ const GBUFFERS_MATRICES: &str = "    hz_ModelViewMatrix = gbufferModelView;\n   
      hz_ModelViewProjectionMatrix = gbufferProjection * gbufferModelView;\n    \
      hz_ModelViewMatrixInverse = gbufferModelViewInverse;\n    \
      hz_ProjectionMatrixInverse = gbufferProjectionInverse;\n    \
-     hz_NormalMatrix = mat3(gbufferModelView);\n    \
-     mat4 hz_light = mat4(vec4(1.0 / 256.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0 / 256.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(1.0 / 32.0, 1.0 / 32.0, 0.0, 1.0));\n    \
+     hz_NormalMatrix = mat3(gbufferModelView);\n";
+
+const GBUFFERS_TEXTURE_MATRIX: &str = "    mat4 hz_light = mat4(vec4(1.0 / 256.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0 / 256.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(1.0 / 32.0, 1.0 / 32.0, 0.0, 1.0));\n    \
      hz_TextureMatrix = mat4[8](mat4(1.0), hz_light, hz_light, mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0));\n";
 
 fn translate(
@@ -393,11 +394,14 @@ fn translate(
     let mut vertex_main = String::from("\nvoid main() {\n");
     match gbuffers {
         None => vertex_main.push_str(
-            "    vec2 hz_p = hz_quad[gl_VertexIndex];\n    hz_Vertex = vec4(hz_p, 0.0, 1.0);\n    \
+            "    uint hz_vi = uint(gl_VertexIndex);\n    vec2 hz_p = vec2(float(hz_vi == 1u || hz_vi == 2u || hz_vi == 4u), float(hz_vi >= 2u && hz_vi != 3u));\n    hz_Vertex = vec4(hz_p, 0.0, 1.0);\n    \
              hz_MultiTexCoord0 = hz_Vertex;\n    hz_Color = vec4(1.0);\n    hz_Normal = vec3(0.0, 0.0, 1.0);\n",
         ),
         Some(inputs) => {
             vertex_main.push_str(&matrices);
+            if v.calls("gl_TextureMatrix") {
+                vertex_main.push_str(GBUFFERS_TEXTURE_MATRIX);
+            }
             vertex_main.push_str(&inputs.body);
         }
     }
@@ -413,7 +417,9 @@ fn translate(
         };
         writeln!(vertex_main, "    {name} = {value};").unwrap();
     }
-    vertex_main.push_str(fog);
+    if v.calls("gl_Fog") {
+        vertex_main.push_str(fog);
+    }
     for name in &v.inits {
         writeln!(vertex_main, "    {name} = hz_init_{name}();").unwrap();
     }
@@ -437,10 +443,17 @@ fn translate(
     )
     .unwrap();
     let mut fragment_main = String::from("\nvoid main() {\n");
-    if gbuffers.is_some() {
+    // Per pixel only when the pack reads them: the matrix product and the eight texture
+    // matrices would cost every fragment (tile GPUs such as Mali feel it most).
+    if gbuffers.is_some() && f.uses_matrices() {
         fragment_main.push_str(&matrices);
+        if f.calls("gl_TextureMatrix") {
+            fragment_main.push_str(GBUFFERS_TEXTURE_MATRIX);
+        }
     }
-    fragment_main.push_str(fog);
+    if f.calls("gl_Fog") {
+        fragment_main.push_str(fog);
+    }
     if f.frag_coord {
         fragment_main.push_str(match target {
             Target::Window => "    hz_FragCoord = vec4(gl_FragCoord.x, hz_target.y - gl_FragCoord.y, gl_FragCoord.zw);\n",
@@ -668,9 +681,11 @@ pub fn translate_compute(compute: &Preprocessed) -> Result<ComputeProgram, Vec<E
         images.push(copy);
     }
     let mut main = String::from("\nvoid main() {\n");
-    main.push_str(
-        "    hz_Fog = hz_FogParameters(hz_fog_color, hz_fog.x, hz_fog.y, hz_fog.z, hz_fog.w);\n",
-    );
+    if c.calls("gl_Fog") {
+        main.push_str(
+            "    hz_Fog = hz_FogParameters(hz_fog_color, hz_fog.x, hz_fog.y, hz_fog.z, hz_fog.w);\n",
+        );
+    }
     for name in &c.inits {
         writeln!(main, "    {name} = hz_init_{name}();").unwrap();
     }
@@ -1068,38 +1083,56 @@ fn scalar_swizzle(text: &str, e: &naga::front::glsl::Error) -> Option<String> {
         out.replace_range(r, "");
     } else {
         let start = expression_start(text, r.start)?;
+        let expr = text[start..r.start].trim();
+        let ctor = if expr.ends_with(['u', 'U']) || expr.starts_with("uint(") {
+            "uvec"
+        } else if expr.starts_with("int(")
+            || (!expr.is_empty() && expr.bytes().all(|b| b.is_ascii_digit()))
+        {
+            "ivec"
+        } else {
+            "vec"
+        };
         out.replace_range(r, ")");
-        out.insert_str(start, &format!("vec{}(", field.len()));
+        out.insert_str(start, &format!("{ctor}{}(", field.len()));
     }
     Some(out)
 }
 
-/// `text` with the integer literals of the `min`/`max`/`clamp` call naga found ambiguous (`e`)
-/// made unsigned: with a `uint` beside them GL takes the `uint` overload.
+/// `text` with integer literals in an ambiguous call (`e`) given their type suffix: `u` for
+/// `min`/`max`/`clamp` beside `uint`, or `.0` for float-only built-ins (`pow`, `step`...).
 fn unsigned_literals(text: &str, e: &naga::front::glsl::Error) -> Option<String> {
     let kind = e.kind.to_string();
     let f = kind
         .strip_prefix("Ambiguous best function for '")?
         .trim_end_matches('\'');
-    if !matches!(f, "min" | "max" | "clamp") {
-        return None;
-    }
+    let suffix = match f {
+        "min" | "max" | "clamp" => "u",
+        "pow" | "mod" | "step" | "smoothstep" | "atan" => ".0",
+        _ => return None,
+    };
     let r = e.meta.to_range()?;
     let call = text.get(r.clone())?;
     let b = call.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.';
     let mut out = String::with_capacity(call.len() + 8);
     let mut i = 0;
+    let mut brackets = 0u32;
     let mut changed = false;
     while i < b.len() {
-        if b[i].is_ascii_digit() && (i == 0 || !word(b[i - 1])) {
+        match b[i] {
+            b'[' => brackets += 1,
+            b']' => brackets = brackets.saturating_sub(1),
+            _ => {}
+        }
+        if brackets == 0 && b[i].is_ascii_digit() && (i == 0 || !word(b[i - 1])) {
             let start = i;
             while i < b.len() && b[i].is_ascii_digit() {
                 i += 1;
             }
             out.push_str(&call[start..i]);
             if i == b.len() || !(word(b[i])) {
-                out.push('u');
+                out.push_str(suffix);
                 changed = true;
             }
             continue;
@@ -1806,9 +1839,67 @@ mod tests {
         assert!(p.is_ok(), "{:?}", p.err());
     }
 
+    /// Built-ins naga's frontend lacks (`frexp`, `matrixCompMult`, `textureQueryLod`), the
+    /// legacy and ARB texture names, and a shadow lookup's bias, which naga refuses.
+    #[test]
+    fn missing_builtins_and_legacy_lookups_translate() {
+        let fsh = "#version 330\nuniform sampler2D colortex0;\nuniform sampler2DShadow shadowtex0;\n\
+                   uniform sampler3D noise3;\nout vec4 color;\n\
+                   float look(sampler2DShadow s, vec3 p) { return texture(s, p, -0.5); }\n\
+                   void main() {\n    int e;\n    float m = frexp(gl_FragCoord.x, e);\n    \
+                   ivec3 e3;\n    vec3 m3 = frexp(gl_FragCoord.xyz, e3);\n    \
+                   mat3 k = matrixCompMult(mat3(2.0), mat3(m));\n    \
+                   vec2 lod = textureQueryLod(colortex0, gl_FragCoord.xy / 64.0);\n    \
+                   float s = shadow2D(shadowtex0, vec3(0.5), 1.0).r + texture(shadowtex0,\n        vec3(0.5),\n        0.25) + look(shadowtex0, vec3(0.25));\n    \
+                   vec4 n = texture3DLodARB(noise3, vec3(0.5), 0.0) + texture2DProjLod(colortex0, vec3(1.0), 0.0);\n    \
+                   color = vec4(m + float(e + e3.x) + m3.y + k[0][0] + lod.x + s, n.xyz);\n}\n";
+        let p = program(
+            &[("composite.vsh", VSH_120), ("composite.fsh", fsh)],
+            Target::Buffers,
+        );
+        assert!(p.is_ok(), "{:?}", p.err());
+    }
+
     /// `x / 0.0` and `sqrt(-1.0)` are GL's infinity and NaN at run time; naga folds them into
     /// constants and refuses them (Mellow, Bloop). `texelFetch2D` is GL_EXT_gpu_shader4's name
     /// (Bliss).
+    #[test]
+    fn sampler_overloads_unnamed_prototypes_and_no_unused_fragment_matrices() {
+        let fsh = "#version 330\nuniform sampler2D colortex0;\nout vec4 color;\n\
+                   vec4 sampleTex(sampler2D, vec2);\n\
+                   vec4 sampleTex(vec2 uv) { return vec4(uv, 0.0, 1.0); }\n\
+                   vec4 sampleTex(sampler2D s, vec2 uv) { return texture(s, uv); }\n\
+                   vec4 sampleTex(sampler2D a, sampler2D b, vec2 uv) { return sampleTex(a, uv) + texture(b, uv); }\n\
+                   void main() {\n                       int k = 1;\n                       uint u = 2u;\n                       color = sampleTex(colortex0, colortex0, vec2(0.5)) + sampleTex(vec2(0.1)) + vec4(u.xx, vec2(k.xx));\n                   }\n";
+        let inputs = GbuffersInputs {
+            attributes: Vec::new(),
+            declarations: String::new(),
+            body: String::new(),
+            after: String::new(),
+            alpha_test: None,
+        };
+        let vsh = "#version 120\nvoid main() { gl_Position = ftransform(); }\n";
+        let pack =
+            Pack::from_zip_bytes("t", zip(&[("shaders/t.vsh", vsh), ("shaders/t.fsh", fsh)]))
+                .unwrap();
+        let p = translate_gbuffers(
+            &preprocess(&pack, "t.vsh", &Macros::standard()),
+            &preprocess(&pack, "t.fsh", &Macros::standard()),
+            Target::Buffers,
+            &inputs,
+        );
+        let p = p.unwrap_or_else(|e| panic!("{e:?}"));
+        let has_global = |m: &naga::Module, needle: &str| {
+            m.global_variables
+                .iter()
+                .any(|(_, g)| g.name.as_deref().is_some_and(|n| n.contains(needle)))
+        };
+        // Fragment stage that reads no compatibility matrices must not initialize them per pixel.
+        assert!(!has_global(&p.fragment, "hz_TextureMatrix"));
+        assert!(!has_global(&p.fragment, "hz_ModelViewProjectionMatrix"));
+        assert!(!has_global(&p.vertex, "hz_TextureMatrix"));
+    }
+
     #[test]
     fn infinities_nans_and_old_fetches_translate() {
         let fsh = "#version 330\nuniform sampler2D noisetex;\nout vec4 color;\nvoid main() {\n    \

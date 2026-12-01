@@ -339,8 +339,8 @@ pub(super) enum Action {
     ToggleMaxFpsMode,
     ToggleZeroLatencyTouch,
     ToggleFastChunkUpload,
-    ToggleSvcFeature,
-    ToggleSvcRnnoise,
+    ToggleExperimentalSvc,
+    ToggleExperimentalSvcRnnoise,
     ToggleExperimentalLeaves,
     // Controls & Control Editor actions
     OpenControlEditor,
@@ -1852,7 +1852,9 @@ impl Launcher {
                 let rich_summary = if crate::catalog::source_only_mod(p) {
                     "Native .hnmod temporarily unsupported on Android; built-in mods are available."
                 } else {
-                    self.catalog.enriched_summaries.get(&p.id)
+                    self.catalog
+                        .enriched_summaries
+                        .get(&p.id)
                         .map_or(p.summary.as_str(), String::as_str)
                 };
                 let summary = ui.fit_text(Face::Regular, 12.5, rich_summary, text_max);
@@ -4104,9 +4106,7 @@ impl Launcher {
             }
             SettingsCategory::Launcher => {
                 let c = &self.catalog.config;
-                let svc_cfg =
-                    horizon_client::voice::config::SvcProtocolConfig::load_from_dir(&game_home);
-                let count = 13;
+                let count = 12;
                 let extra_ime = if ime_top_dp.is_some() { 180.0 } else { 0.0 };
                 let max_scroll =
                     (count as f32 * step_y + extra_ime - (list_bottom - list_top)).max(0.0);
@@ -4143,7 +4143,7 @@ impl Launcher {
                 };
                 let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
 
-                let rows: [(&str, &str, SettingControl<'_>); 13] = [
+                let rows: [(&str, &str, SettingControl<'_>); 12] = [
                     (
                         "APPEARANCE, DPI SCALING & MOTION",
                         "Material 3 Expressive theme studio, adaptive phone DPI scaling & animation toggles",
@@ -4216,11 +4216,6 @@ impl Launcher {
                         "Open game & world folders",
                         "Manage saves, resource packs and mods in Android Files",
                         SettingControl::Button("Open Files", Action::GameFiles, false),
-                    ),
-                    (
-                        "Simple Voice Chat (SVC)",
-                        "Enable built-in proximity voice chat, HUD indicator & 3D spatial audio in multiplayer",
-                        SettingControl::Toggle(svc_cfg.enabled, Action::ToggleSvcFeature),
                     ),
                 ];
 
@@ -5214,8 +5209,6 @@ impl Launcher {
             }
             SettingsCategory::Experimental => {
                 let c = &self.catalog.config;
-                let svc_cfg =
-                    horizon_client::voice::config::SvcProtocolConfig::load_from_dir(&game_home);
                 let count = 13;
                 let max_scroll = (count as f32 * step_y - (list_bottom - list_top)).max(0.0);
                 self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
@@ -5230,7 +5223,7 @@ impl Launcher {
                 } else {
                     "Balanced Default"
                 };
-                let svc_badge = if svc_cfg.enabled {
+                let svc_badge = if c.svc_enabled {
                     "SVC Enabled"
                 } else {
                     "SVC Disabled"
@@ -5297,19 +5290,19 @@ impl Launcher {
                         ),
                     ),
                     (
-                        "SIMPLE VOICE CHAT (SVC) ENGINE",
-                        "Built-in 48kHz Opus VOIP, RNNoise neural denoiser, Voice-Gated AGC & 3D spatial audio",
+                        "VOICE CHAT & ACOUSTIC CONDITIONING",
+                        "Built-in Simple Voice Chat 2.6.x (Complex Voice Chat v2.0.0) & RNNoise filter",
                         SettingControl::SectionHeader(svc_badge, Icon::Flask),
                     ),
                     (
-                        "Simple Voice Chat (SVC)",
-                        "Enable built-in proximity voice chat, HUD indicator & UDP audio engine in multiplayer",
-                        SettingControl::Toggle(svc_cfg.enabled, Action::ToggleSvcFeature),
+                        "Built-in Simple Voice Chat (SVC)",
+                        "Enables proximity voice chat, groups, V-menu & UDP Opus audio on SVC servers",
+                        SettingControl::Toggle(c.svc_enabled, Action::ToggleExperimentalSvc),
                     ),
                     (
-                        "SVC RNNoise Neural Denoiser",
-                        "Suppress background noise with dual 10ms RNNoise neural sub-frames & Voice-Gated AGC",
-                        SettingControl::Toggle(svc_cfg.rnnoise_enabled, Action::ToggleSvcRnnoise),
+                        "SVC RNNoise & Echo Suppression",
+                        "Post-AEC RNNoise neural denoiser, NLMS echo filter & smart speaker ducking",
+                        SettingControl::Toggle(c.svc_rnnoise, Action::ToggleExperimentalSvcRnnoise),
                     ),
                 ];
 
@@ -5704,6 +5697,34 @@ impl Launcher {
                 self.catalog.config.experimental_leaf_culling ^= true;
                 self.catalog.config.save(&self.home)?;
             }
+            Some(Action::ToggleExperimentalSvc) => {
+                self.catalog.config.svc_enabled ^= true;
+                self.catalog.config.save(&self.home)?;
+                horizon_client::android_runtime::set_experimental_svc(
+                    self.catalog.config.svc_enabled,
+                    self.catalog.config.svc_rnnoise,
+                );
+                self.catalog.status = if self.catalog.config.svc_enabled {
+                    "Built-in Simple Voice Chat enabled."
+                } else {
+                    "Built-in Simple Voice Chat disabled."
+                }
+                .into();
+            }
+            Some(Action::ToggleExperimentalSvcRnnoise) => {
+                self.catalog.config.svc_rnnoise ^= true;
+                self.catalog.config.save(&self.home)?;
+                horizon_client::android_runtime::set_experimental_svc(
+                    self.catalog.config.svc_enabled,
+                    self.catalog.config.svc_rnnoise,
+                );
+                self.catalog.status = if self.catalog.config.svc_rnnoise {
+                    "SVC RNNoise & echo suppression filter enabled."
+                } else {
+                    "SVC RNNoise & echo suppression filter disabled."
+                }
+                .into();
+            }
             Some(Action::ToggleFastChunkUpload) => {
                 self.catalog.config.fast_chunk_upload = !self.catalog.config.fast_chunk_upload;
                 self.catalog.config.save(&self.home)?;
@@ -5712,36 +5733,6 @@ impl Launcher {
                     "Fast Chunk Mesh Upload Boost active."
                 } else {
                     "Standard chunk mesh upload active."
-                }
-                .into();
-            }
-            Some(Action::ToggleSvcFeature) => {
-                let game_home = self.catalog.config.game_home(&self.home);
-                let mut svc_cfg =
-                    horizon_client::voice::config::SvcProtocolConfig::load_from_dir(&game_home);
-                svc_cfg.enabled = !svc_cfg.enabled;
-                let _ = svc_cfg.save_to_dir(&game_home);
-                let _ = svc_cfg.save_to_dir(&self.home);
-                let enabled = svc_cfg.enabled;
-                self.modify_touch_settings(|t| t.svc_enabled = enabled);
-                self.catalog.status = if enabled {
-                    "Simple Voice Chat (SVC) enabled."
-                } else {
-                    "Simple Voice Chat (SVC) disabled."
-                }
-                .into();
-            }
-            Some(Action::ToggleSvcRnnoise) => {
-                let game_home = self.catalog.config.game_home(&self.home);
-                let mut svc_cfg =
-                    horizon_client::voice::config::SvcProtocolConfig::load_from_dir(&game_home);
-                svc_cfg.rnnoise_enabled = !svc_cfg.rnnoise_enabled;
-                let _ = svc_cfg.save_to_dir(&game_home);
-                let _ = svc_cfg.save_to_dir(&self.home);
-                self.catalog.status = if svc_cfg.rnnoise_enabled {
-                    "SVC RNNoise Neural Denoiser & Voice-Gated AGC enabled."
-                } else {
-                    "SVC RNNoise Neural Denoiser disabled."
                 }
                 .into();
             }

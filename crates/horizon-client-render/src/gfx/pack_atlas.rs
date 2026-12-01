@@ -211,26 +211,14 @@ impl PackAtlas {
         if flat {
             body.push_str(FACE);
         } else {
+            // The face's normal and tangent by selects, not from a local array indexed per
+            // vertex: tile GPUs (Mali) keep such arrays in per-thread stack memory.
             body.push_str(
                 "    uint hz_face = min((uint(round(hz_v_color.a * 255.0)) >> 4u) & 7u, 5u);\n    \
-                 vec3 hz_faces[6] = vec3[6](\n        \
-                     vec3(0.0, -1.0, 0.0),\n        \
-                     vec3(0.0, 1.0, 0.0),\n        \
-                     vec3(0.0, 0.0, -1.0),\n        \
-                     vec3(0.0, 0.0, 1.0),\n        \
-                     vec3(-1.0, 0.0, 0.0),\n        \
-                     vec3(1.0, 0.0, 0.0)\n    \
-                 );\n    \
-                 vec4 hz_tangents[6] = vec4[6](\n        \
-                     vec4(1.0, 0.0, 0.0, -1.0),\n        \
-                     vec4(1.0, 0.0, 0.0, 1.0),\n        \
-                     vec4(-1.0, 0.0, 0.0, 1.0),\n        \
-                     vec4(1.0, 0.0, 0.0, 1.0),\n        \
-                     vec4(0.0, 0.0, 1.0, 1.0),\n        \
-                     vec4(0.0, 0.0, -1.0, 1.0)\n    \
-                 );\n    \
-                 hz_Normal = hz_faces[hz_face];\n    \
-                 hz_tangent = hz_tangents[hz_face];\n",
+                 uint hz_axis = hz_face >> 1u;\n    \
+                 float hz_sign = (hz_face & 1u) != 0u ? 1.0 : -1.0;\n    \
+                 hz_Normal = vec3(hz_axis == 2u ? hz_sign : 0.0, hz_axis == 0u ? hz_sign : 0.0, hz_axis == 1u ? hz_sign : 0.0);\n    \
+                 hz_tangent = vec4(hz_axis == 0u ? 1.0 : (hz_axis == 1u ? hz_sign : 0.0), 0.0, hz_axis == 2u ? -hz_sign : 0.0, hz_face == 0u ? -1.0 : 1.0);\n",
             );
         }
         declarations.push_str("vec2 hz_cell; vec2 hz_scale; vec4 hz_tangent;\n");

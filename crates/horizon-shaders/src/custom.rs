@@ -60,21 +60,126 @@ impl Val {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Func {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    ToRad,
+    ToDeg,
+    Min,
+    Max,
+    Clamp,
+    Abs,
+    Floor,
+    Ceil,
+    Exp,
+    Exp2,
+    Exp10,
+    Frac,
+    Log,
+    Log2,
+    Log10,
+    Sqrt,
+    Round,
+    Sign,
+    Pow,
+    Fmod,
+    Lerp,
+    Mix,
+    Edge,
+    Random,
+    RandomInt,
+    If,
+    Smooth,
+    Print,
+    Between,
+    Equals,
+    In,
+    Vec(u8),
+    Unknown,
+}
+
+impl Func {
+    fn parse(name: &str) -> Self {
+        match name {
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "asin" => Self::Asin,
+            "acos" => Self::Acos,
+            "atan" => Self::Atan,
+            "atan2" => Self::Atan2,
+            "torad" | "radians" => Self::ToRad,
+            "todeg" | "degrees" => Self::ToDeg,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "clamp" => Self::Clamp,
+            "abs" => Self::Abs,
+            "floor" => Self::Floor,
+            "ceil" => Self::Ceil,
+            "exp" => Self::Exp,
+            "exp2" => Self::Exp2,
+            "exp10" => Self::Exp10,
+            "frac" => Self::Frac,
+            "log" => Self::Log,
+            "log2" => Self::Log2,
+            "log10" => Self::Log10,
+            "sqrt" => Self::Sqrt,
+            "round" => Self::Round,
+            "signum" | "sign" => Self::Sign,
+            "pow" => Self::Pow,
+            "fmod" => Self::Fmod,
+            "lerp" => Self::Lerp,
+            "mix" => Self::Mix,
+            "edge" => Self::Edge,
+            "random" => Self::Random,
+            "randomInt" => Self::RandomInt,
+            "if" | "ifb" => Self::If,
+            "smooth" => Self::Smooth,
+            "print" => Self::Print,
+            "between" => Self::Between,
+            "equals" => Self::Equals,
+            "in" => Self::In,
+            "vec2" => Self::Vec(2),
+            "vec3" => Self::Vec(3),
+            "vec4" => Self::Vec(4),
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Expr {
     Num(f64),
-    /// A name and its component (`x`, `2`, `2.1` as column 2, row 1).
+    Const(Val),
+    /// An earlier `variable.*`/`uniform.*` item, indexed into `Custom::vars`.
+    Local(usize, Option<(usize, Option<usize>)>),
+    /// A game uniform, biome/category/precipitation constant, or unknown name.
     Name(String, Option<(usize, Option<usize>)>),
-    Call(String, Vec<Expr>, usize),
+    Call(Func, String, Vec<Expr>, usize),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Bin(&'static str, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ValType {
+    Float,
+    Int,
+    Bool,
+    Vec(usize),
 }
 
 #[derive(Debug)]
 struct Item {
     name: String,
     ty: String,
+    val_ty: ValType,
     uniform: bool,
     expr: Expr,
 }
@@ -83,8 +188,10 @@ struct Item {
 #[derive(Debug, Default)]
 pub struct Custom {
     items: Vec<Item>,
-    /// `smooth` state per call site.
-    smooth: HashMap<usize, f64>,
+    /// Reusable per-frame storage indexed by item position (no HashMap per frame).
+    vars: Vec<Val>,
+    /// `smooth` state per call site `(value, initialized)` (indexed by `site - 1`).
+    smooth: Vec<(f64, bool)>,
     seed: u64,
     unknown: HashSet<String>,
     /// `BIOME_*`, `CAT_*` and `PPT_*` (crate::biomes).
@@ -111,21 +218,35 @@ impl Custom {
             let Some((ty, name)) = rest.split_once('.') else {
                 continue;
             };
-            if !matches!(ty, "float" | "int" | "bool" | "vec2" | "vec3" | "vec4") {
-                out.notes
-                    .push(format!("{}: type `{ty}` is not supported", e.key));
-                continue;
-            }
+            let val_ty = match ty {
+                "float" => ValType::Float,
+                "int" => ValType::Int,
+                "bool" => ValType::Bool,
+                "vec2" => ValType::Vec(2),
+                "vec3" => ValType::Vec(3),
+                "vec4" => ValType::Vec(4),
+                _ => {
+                    out.notes
+                        .push(format!("{}: type `{ty}` is not supported", e.key));
+                    continue;
+                }
+            };
             match Parser::new(&e.value, &mut out.calls).expr_all() {
-                Ok(expr) => out.items.push(Item {
-                    name: name.to_owned(),
-                    ty: ty.to_owned(),
-                    uniform,
-                    expr,
-                }),
+                Ok(mut expr) => {
+                    bind_locals(&mut expr, &out.items);
+                    out.items.push(Item {
+                        name: name.to_owned(),
+                        ty: ty.to_owned(),
+                        val_ty,
+                        uniform,
+                        expr,
+                    });
+                }
                 Err(m) => out.notes.push(format!("{}: {m}", e.key)),
             }
         }
+        out.vars.resize(out.items.len(), Val::scalar(0.0));
+        out.smooth.resize(out.calls, (0.0, false));
         out
     }
 
@@ -133,7 +254,9 @@ impl Custom {
     /// (for runs whose values are not the world's: the load-time dry run, frames before the
     /// camera's biome is known).
     pub fn restart_smoothing(&mut self) {
-        self.smooth.clear();
+        for s in &mut self.smooth {
+            s.1 = false;
+        }
     }
 
     /// Names the game's biomes (registry identifiers, in id order) for `BIOME_*`.
@@ -153,17 +276,31 @@ impl Custom {
     /// values of the game's uniforms and constants (`BIOME_*`...). Returns the uniforms'
     /// values, in the order of `uniforms`.
     pub fn eval(&mut self, dt: f64, builtin: &dyn Fn(&str) -> Option<Val>) -> Vec<Val> {
-        let mut vars: HashMap<String, Val> = HashMap::new();
         let mut out = Vec::new();
+        self.eval_into(dt, &mut out, builtin);
+        out
+    }
+
+    /// Evaluates everything into a caller-owned `out` buffer so per-frame runs reuse capacity
+    /// with zero heap allocations.
+    pub fn eval_into(
+        &mut self,
+        dt: f64,
+        out: &mut Vec<Val>,
+        builtin: &dyn Fn(&str) -> Option<Val>,
+    ) {
+        out.clear();
         let items = std::mem::take(&mut self.items);
-        for item in &items {
-            let v = self.value(&item.expr, dt, &vars, builtin);
-            let v = match item.ty.as_str() {
-                "int" => Val::scalar(v.x().trunc()),
-                "bool" => Val::scalar(f64::from(u8::from(v.truth()))),
-                "float" => Val::scalar(v.x()),
-                t => {
-                    let n = (t.as_bytes()[3] - b'0') as usize;
+        if self.vars.len() < items.len() {
+            self.vars.resize(items.len(), Val::scalar(0.0));
+        }
+        for (idx, item) in items.iter().enumerate() {
+            let v = self.value(&item.expr, dt, builtin);
+            let v = match item.val_ty {
+                ValType::Int => Val::scalar(v.x().trunc()),
+                ValType::Bool => Val::scalar(f64::from(u8::from(v.truth()))),
+                ValType::Float => Val::scalar(v.x()),
+                ValType::Vec(n) => {
                     let mut v = v;
                     if v.n == 1 {
                         let x = v.v[0];
@@ -173,13 +310,12 @@ impl Custom {
                     v
                 }
             };
-            vars.insert(item.name.clone(), v);
+            self.vars[idx] = v;
             if item.uniform {
                 out.push(v);
             }
         }
         self.items = items;
-        out
     }
 
     fn random(&mut self) -> f64 {
@@ -189,30 +325,13 @@ impl Custom {
         (self.seed >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    fn value(
-        &mut self,
-        e: &Expr,
-        dt: f64,
-        vars: &HashMap<String, Val>,
-        builtin: &dyn Fn(&str) -> Option<Val>,
-    ) -> Val {
-        let ev = |e: &Expr, s: &mut Self| s.value(e, dt, vars, builtin);
+    fn value(&mut self, e: &Expr, dt: f64, builtin: &dyn Fn(&str) -> Option<Val>) -> Val {
         match e {
             Expr::Num(x) => Val::scalar(*x),
+            Expr::Const(v) => *v,
+            Expr::Local(slot, component) => extract_component(self.vars[*slot], *component),
             Expr::Name(name, component) => {
-                let v = match name.as_str() {
-                    "pi" => Some(Val::scalar(std::f64::consts::PI)),
-                    "true" | "isRightHanded" | "is_on_ground" | "hasSkylight" => Some(Val::scalar(1.0)),
-                    "false" | "isNether" | "hasCeiling" => Some(Val::scalar(0.0)),
-                    "bedrockLevel" => Some(Val::scalar(-64.0)),
-                    "heightLimit" | "logicalHeightLimit" => Some(Val::scalar(384.0)),
-                    "lightningBoltPosition" => Some(Val::vector(&[0.0, 10000.0, 0.0, 0.0])),
-                    n => vars
-                        .get(n)
-                        .copied()
-                        .or_else(|| builtin(n))
-                        .or_else(|| self.constants.get(n).map(|&x| Val::scalar(x))),
-                };
+                let v = builtin(name).or_else(|| self.constants.get(name).map(|&x| Val::scalar(x)));
                 if v.is_none() && name.starts_with("BIOME_") {
                     if self.unknown.insert(name.clone()) {
                         self.notes
@@ -226,18 +345,13 @@ impl Custom {
                     }
                     return Val::scalar(0.0);
                 };
-                match component {
-                    None => v,
-                    // `m.c.r` is GLSL's m[c][r], stored column after column: packs transform a
-                    // view vector to the world as `inverse.0.0 * x + inverse.1.0 * y + ...`.
-                    Some((column, Some(row))) => Val::scalar(v.v[column * 4 + row]),
-                    Some((i, None)) => Val::scalar(v.v[*i]),
-                }
+                extract_component(v, *component)
             }
-            Expr::Neg(a) => ev(a, self).map(|x| -x),
-            Expr::Not(a) => Val::scalar(f64::from(u8::from(!ev(a, self).truth()))),
+            Expr::Neg(a) => self.value(a, dt, builtin).map(|x| -x),
+            Expr::Not(a) => Val::scalar(f64::from(u8::from(!self.value(a, dt, builtin).truth()))),
             Expr::Bin(op, a, b) => {
-                let (a, b) = (ev(a, self), ev(b, self));
+                let a = self.value(a, dt, builtin);
+                let b = self.value(b, dt, builtin);
                 let bool_ = |c: bool| Val::scalar(f64::from(u8::from(c)));
                 match *op {
                     "+" => a.zip(b, |x, y| x + y),
@@ -255,59 +369,71 @@ impl Custom {
                     _ => bool_(a.truth() || b.truth()),
                 }
             }
-            Expr::Call(f, args, site) => {
-                let a: Vec<Val> = args.iter().map(|e| ev(e, self)).collect();
+            Expr::Call(func, name, args, site) => {
+                let mut stack = [Val::scalar(0.0); 16];
+                let mut heap = Vec::new();
+                let a: &[Val] = if args.len() <= stack.len() {
+                    for (slot, expr) in stack.iter_mut().zip(args) {
+                        *slot = self.value(expr, dt, builtin);
+                    }
+                    &stack[..args.len()]
+                } else {
+                    heap.extend(args.iter().map(|e| self.value(e, dt, builtin)));
+                    &heap
+                };
                 let arg = |i: usize| a.get(i).copied().unwrap_or(Val::scalar(0.0));
                 let x = arg(0).x();
                 let one = |g: fn(f64) -> f64| arg(0).map(g);
-                match f.as_str() {
-                    "sin" => one(f64::sin),
-                    "cos" => one(f64::cos),
-                    "tan" => one(f64::tan),
-                    "asin" => one(f64::asin),
-                    "acos" => one(f64::acos),
-                    "atan" if a.len() == 2 => Val::scalar(x.atan2(arg(1).x())),
-                    "atan" => one(f64::atan),
-                    "atan2" => Val::scalar(x.atan2(arg(1).x())),
-                    "torad" | "radians" => one(f64::to_radians),
-                    "todeg" | "degrees" => one(f64::to_degrees),
-                    "min" => a
+                match *func {
+                    Func::Sin => one(f64::sin),
+                    Func::Cos => one(f64::cos),
+                    Func::Tan => one(f64::tan),
+                    Func::Asin => one(f64::asin),
+                    Func::Acos => one(f64::acos),
+                    Func::Atan if a.len() == 2 => Val::scalar(x.atan2(arg(1).x())),
+                    Func::Atan => one(f64::atan),
+                    Func::Atan2 => Val::scalar(x.atan2(arg(1).x())),
+                    Func::ToRad => one(f64::to_radians),
+                    Func::ToDeg => one(f64::to_degrees),
+                    Func::Min => a
                         .iter()
                         .copied()
                         .reduce(|p, q| p.zip(q, f64::min))
                         .unwrap_or(arg(0)),
-                    "max" => a
+                    Func::Max => a
                         .iter()
                         .copied()
                         .reduce(|p, q| p.zip(q, f64::max))
                         .unwrap_or(arg(0)),
-                    "clamp" => arg(0).zip(arg(1), f64::max).zip(arg(2), f64::min),
-                    "abs" => one(f64::abs),
-                    "floor" => one(f64::floor),
-                    "ceil" => one(f64::ceil),
-                    "exp" => one(f64::exp),
-                    "exp2" => one(f64::exp2),
-                    "exp10" => one(|v| 10f64.powf(v)),
-                    "frac" => one(|v| v - v.floor()),
-                    "log" if a.len() == 2 => Val::scalar(arg(1).x().log(x)),
-                    "log" => one(f64::ln),
-                    "log2" => one(f64::log2),
-                    "log10" => one(f64::log10),
-                    "sqrt" => one(f64::sqrt),
-                    "round" => one(f64::round),
-                    "signum" | "sign" => one(|v| if v == 0.0 { 0.0 } else { v.signum() }),
-                    "pow" => arg(0).zip(arg(1), f64::powf),
-                    "fmod" => arg(0).zip(arg(1), |p, q| p - q * (p / q).floor()),
-                    "lerp" => arg(1).zip(arg(2), |p, q| p + (q - p) * x),
-                    "mix" => arg(0).zip(arg(1), |p, q| p + (q - p) * arg(2).x()),
-                    "edge" => Val::scalar(if arg(1).x() < x { 0.0 } else { 1.0 }),
-                    "random" if a.len() == 2 => Val::scalar(x + (arg(1).x() - x) * self.random()),
-                    "random" => Val::scalar(self.random()),
-                    "randomInt" if a.len() == 2 => {
+                    Func::Clamp => arg(0).zip(arg(1), f64::max).zip(arg(2), f64::min),
+                    Func::Abs => one(f64::abs),
+                    Func::Floor => one(f64::floor),
+                    Func::Ceil => one(f64::ceil),
+                    Func::Exp => one(f64::exp),
+                    Func::Exp2 => one(f64::exp2),
+                    Func::Exp10 => one(|v| 10f64.powf(v)),
+                    Func::Frac => one(|v| v - v.floor()),
+                    Func::Log if a.len() == 2 => Val::scalar(arg(1).x().log(x)),
+                    Func::Log => one(f64::ln),
+                    Func::Log2 => one(f64::log2),
+                    Func::Log10 => one(f64::log10),
+                    Func::Sqrt => one(f64::sqrt),
+                    Func::Round => one(f64::round),
+                    Func::Sign => one(|v| if v == 0.0 { 0.0 } else { v.signum() }),
+                    Func::Pow => arg(0).zip(arg(1), f64::powf),
+                    Func::Fmod => arg(0).zip(arg(1), |p, q| p - q * (p / q).floor()),
+                    Func::Lerp => arg(1).zip(arg(2), |p, q| p + (q - p) * x),
+                    Func::Mix => arg(0).zip(arg(1), |p, q| p + (q - p) * arg(2).x()),
+                    Func::Edge => Val::scalar(if arg(1).x() < x { 0.0 } else { 1.0 }),
+                    Func::Random if a.len() == 2 => {
+                        Val::scalar(x + (arg(1).x() - x) * self.random())
+                    }
+                    Func::Random => Val::scalar(self.random()),
+                    Func::RandomInt if a.len() == 2 => {
                         Val::scalar((x + (arg(1).x() - x) * self.random()).floor())
                     }
-                    "randomInt" => Val::scalar((self.random() * f64::from(i32::MAX)).floor()),
-                    "if" | "ifb" => {
+                    Func::RandomInt => Val::scalar((self.random() * f64::from(i32::MAX)).floor()),
+                    Func::If => {
                         let mut i = 0;
                         while i + 1 < a.len() {
                             if a[i].truth() {
@@ -317,47 +443,111 @@ impl Custom {
                         }
                         a.last().copied().unwrap_or(Val::scalar(0.0))
                     }
-                    "smooth" => {
+                    Func::Smooth => {
                         let (val, fade_in, fade_out) = match a.len() {
                             4 => (arg(1).x(), arg(2).x(), arg(3).x()),
                             3 => (x, arg(1).x(), arg(2).x()),
                             2 => (x, arg(1).x(), arg(1).x()),
                             _ => (x, 1.0, 1.0),
                         };
-                        let state = self.smooth.entry(*site).or_insert(val);
-                        let fade = if val > *state { fade_in } else { fade_out };
-                        if fade > 0.0 {
-                            *state = val + (*state - val) * 0.5f64.powf(dt / fade);
-                        } else {
-                            *state = val;
+                        let slot = &mut self.smooth[*site - 1];
+                        if !slot.1 {
+                            *slot = (val, true);
                         }
-                        Val::scalar(*state)
+                        let fade = if val > slot.0 { fade_in } else { fade_out };
+                        if fade > 0.0 {
+                            slot.0 = val + (slot.0 - val) * 0.5f64.powf(dt / fade);
+                        } else {
+                            slot.0 = val;
+                        }
+                        Val::scalar(slot.0)
                     }
-                    "print" => arg(2),
-                    "between" => {
+                    Func::Print => arg(2),
+                    Func::Between => {
                         Val::scalar(f64::from(u8::from(x >= arg(1).x() && x <= arg(2).x())))
                     }
-                    "equals" => {
+                    Func::Equals => {
                         Val::scalar(f64::from(u8::from((x - arg(1).x()).abs() <= arg(2).x())))
                     }
-                    "in" => Val::scalar(f64::from(u8::from(a[1..].iter().any(|v| v.x() == x)))),
-                    "vec2" | "vec3" | "vec4" => {
-                        let n = (f.as_bytes()[3] - b'0') as usize;
-                        let mut c: Vec<f64> = a.iter().flat_map(|v| v.v[..v.n].to_vec()).collect();
-                        if c.len() == 1 {
-                            c = vec![c[0]; n];
+                    Func::In => Val::scalar(f64::from(u8::from(a[1..].iter().any(|v| v.x() == x)))),
+                    Func::Vec(n) => {
+                        let n = n as usize;
+                        let mut v = Val::scalar(0.0);
+                        v.n = n;
+                        let mut k = 0usize;
+                        for val in a {
+                            for &c in &val.v[..val.n] {
+                                if k < n {
+                                    v.v[k] = c;
+                                    k += 1;
+                                }
+                            }
                         }
-                        c.resize(n, 0.0);
-                        Val::vector(&c)
+                        if k == 1 {
+                            let x = v.v[0];
+                            v.v[..n].fill(x);
+                        }
+                        v
                     }
-                    _ => {
-                        if self.unknown.insert(f.clone()) {
-                            self.notes.push(format!("`{f}()` is unknown; it gives 0"));
+                    Func::Unknown => {
+                        if self.unknown.insert(name.clone()) {
+                            self.notes
+                                .push(format!("`{name}()` is unknown; it gives 0"));
                         }
                         Val::scalar(0.0)
                     }
                 }
             }
+        }
+    }
+}
+
+fn extract_component(v: Val, component: Option<(usize, Option<usize>)>) -> Val {
+    match component {
+        None => v,
+        // `m.c.r` is GLSL's m[c][r], stored column after column: packs transform a
+        // view vector to the world as `inverse.0.0 * x + inverse.1.0 * y + ...`.
+        Some((column, Some(row))) => Val::scalar(v.v[column * 4 + row]),
+        Some((i, None)) => Val::scalar(v.v[i]),
+    }
+}
+
+fn constant_builtin(name: &str) -> Option<Val> {
+    Some(match name {
+        "pi" => Val::scalar(std::f64::consts::PI),
+        "true" | "isRightHanded" | "is_on_ground" | "isOnGround" | "hasSkylight" => {
+            Val::scalar(1.0)
+        }
+        "false" | "isNether" | "hasCeiling" => Val::scalar(0.0),
+        "bedrockLevel" => Val::scalar(-64.0),
+        "heightLimit" | "logicalHeightLimit" => Val::scalar(384.0),
+        "lightningBoltPosition" => Val::vector(&[0.0, 10000.0, 0.0, 0.0]),
+        _ => return None,
+    })
+}
+
+/// Resolves names that reference earlier items (`Local`) or compile-time constants (`Const`)
+/// once at parse time so frame evaluation does zero HashMap lookups or string allocations.
+fn bind_locals(expr: &mut Expr, earlier: &[Item]) {
+    match expr {
+        Expr::Num(_) | Expr::Const(_) | Expr::Local(_, _) => {}
+        Expr::Name(name, component) => {
+            let c = *component;
+            if let Some(pos) = earlier.iter().rposition(|i| i.name == *name) {
+                *expr = Expr::Local(pos, c);
+            } else if let Some(val) = constant_builtin(name) {
+                *expr = Expr::Const(extract_component(val, c));
+            }
+        }
+        Expr::Call(_, _, args, _) => {
+            for arg in args {
+                bind_locals(arg, earlier);
+            }
+        }
+        Expr::Neg(a) | Expr::Not(a) => bind_locals(a, earlier),
+        Expr::Bin(_, a, b) => {
+            bind_locals(a, earlier);
+            bind_locals(b, earlier);
         }
     }
 }
@@ -507,7 +697,7 @@ impl<'a> Parser<'a> {
                 }
             }
             *self.calls += 1;
-            return Ok(Expr::Call(t, args, *self.calls));
+            return Ok(Expr::Call(Func::parse(&t), t, args, *self.calls));
         }
         let component = if self.eat(".") {
             let c = self.peek().map(str::to_owned).ok_or("nothing after `.`")?;

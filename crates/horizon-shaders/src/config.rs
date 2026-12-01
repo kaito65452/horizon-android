@@ -105,6 +105,8 @@ pub struct Buffer {
     pub clear_color: Option<[f32; 4]>,
     /// `<buffer>MipmapEnabled`.
     pub mipmap: bool,
+    /// `<buffer>Nearest`: sample with point filtering even when float-typed.
+    pub nearest: bool,
 }
 
 impl Default for Buffer {
@@ -114,6 +116,7 @@ impl Default for Buffer {
             clear: true,
             clear_color: None,
             mipmap: false,
+            nearest: false,
         }
     }
 }
@@ -143,6 +146,8 @@ pub struct Shadow {
     pub far: f32,
     /// `shadowHardwareFiltering(0|1)`: shadowtex0/1 sampled with depth comparison.
     pub hardware_filtering: [bool; 2],
+    /// `shadowtex0Nearest` / `shadowtex1Nearest` (Iris 7.1): point sampling on shadow depth.
+    pub nearest: [bool; 2],
     /// `shadowcolor0/1`: format, cleared every frame, clear colour (default white).
     pub colors: [Buffer; 2],
 }
@@ -165,6 +170,7 @@ impl Default for Shadow {
             near: 0.05,
             far: 256.0,
             hardware_filtering: [false; 2],
+            nearest: [false; 2],
             colors: [white.clone(), white],
         }
     }
@@ -174,6 +180,8 @@ impl Default for Shadow {
 pub struct Config {
     pub buffers: [Buffer; BUFFERS],
     pub shadow: Shadow,
+    /// `centerDepthHalflife` (Iris / OptiFine, default 1.0 s): half-life of `centerDepthSmooth`.
+    pub center_depth_halflife: f32,
     /// Conflicting or unreadable settings, as `file:line: message`.
     pub notes: Vec<String>,
     format_set: [bool; BUFFERS],
@@ -187,6 +195,7 @@ impl Default for Config {
         Self {
             buffers: std::array::from_fn(|_| Buffer::default()),
             shadow: Shadow::default(),
+            center_depth_halflife: 1.0,
             notes: Vec::new(),
             format_set: [false; BUFFERS],
             seen: Vec::new(),
@@ -251,6 +260,12 @@ impl Config {
     }
 
     fn constant(&mut self, place: &str, ty: &str, name: &str, value: &str) {
+        if name == "centerDepthHalflife" && ty == "float" {
+            if let Some(n) = number(value).filter(|n| n.is_finite() && *n > 0.0) {
+                self.center_depth_halflife = n;
+            }
+            return;
+        }
         if self.shadow_constant(ty, name, value) {
             return;
         }
@@ -259,6 +274,7 @@ impl Config {
             ("ClearColor", "vec4"),
             ("Clear", "bool"),
             ("MipmapEnabled", "bool"),
+            ("Nearest", "bool"),
         ];
         let Some((buffer, setting)) = settings.iter().find_map(|(suffix, want)| {
             let buffer = buffer_index(name.strip_suffix(suffix)?)?;
@@ -274,7 +290,8 @@ impl Config {
             }),
             "ClearColor" => vec4(value).map(|c| b.clear_color = Some(c)),
             "Clear" => boolean(value).map(|v| b.clear = v),
-            _ => boolean(value).map(|v| b.mipmap = v),
+            "MipmapEnabled" => boolean(value).map(|v| b.mipmap = v),
+            _ => boolean(value).map(|v| b.nearest = v),
         };
         if ok.is_none() {
             let problem = match setting {
@@ -333,6 +350,16 @@ impl Config {
                     s.hardware_filtering[usize::from(name.ends_with('1'))] = b;
                 }
             }
+            "shadowtex0Nearest" | "shadowtex1Nearest" | "shadow0Nearest" | "shadow1Nearest" => {
+                if let Some(b) = boolean(value) {
+                    s.nearest[usize::from(name.contains('1'))] = b;
+                }
+            }
+            "shadowNearest" => {
+                if let Some(b) = boolean(value) {
+                    s.nearest = [b; 2];
+                }
+            }
             _ => {
                 let color = ["shadowcolor0", "shadowcolor1", "shadowcolor"]
                     .iter()
@@ -357,6 +384,11 @@ impl Config {
                             b.clear_color = Some(c);
                         }
                     }
+                    ("Nearest", "bool") => {
+                        if let Some(v) = boolean(value) {
+                            b.nearest = v;
+                        }
+                    }
                     _ => return false,
                 }
             }
@@ -369,8 +401,13 @@ impl Config {
 /// of its live code, or `None` without one (then it writes buffers 0 to 7). 6.1.4.
 pub fn draw_buffers(pp: &Preprocessed) -> Option<Vec<u32>> {
     let mut found = None;
-    for (_, comment) in &pp.comments {
-        let text = comment.trim();
+    // A block comment may hold other lines (commented-out constants, ` * ` margins) beside it.
+    let lines = pp
+        .comments
+        .iter()
+        .flat_map(|(_, c)| c.lines())
+        .map(|l| l.trim().trim_start_matches('*').trim());
+    for text in lines {
         if let Some(digits) = text.strip_prefix("DRAWBUFFERS:") {
             let list: Option<Vec<u32>> = digits.trim().chars().map(|c| c.to_digit(10)).collect();
             found = list.or(found);
@@ -522,6 +559,16 @@ mod tests {
         assert_eq!(b[2].clear_color, Some([1.0; 4]));
         assert_eq!(b[1].format, Format::parse("RGBA32F").unwrap(), "gdepth");
         assert!(config.notes.is_empty(), "{:?}", config.notes);
+    }
+
+    #[test]
+    fn draw_buffers_inside_a_longer_block_comment() {
+        let pp = stage(
+            "/*\nconst int colortex0Format = RGBA16F;\n * RENDERTARGETS: 0,3\n*/\nvoid main() {}\n",
+        );
+        assert_eq!(draw_buffers(&pp), Some(vec![0, 3]));
+        let pp = stage("/*\n DRAWBUFFERS:12 \n*/\nvoid main() {}\n");
+        assert_eq!(draw_buffers(&pp), Some(vec![1, 2]));
     }
 
     #[test]

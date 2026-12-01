@@ -28,43 +28,102 @@ const INVERSE: &str = "mat2 hz_inverse(mat2 m) { return mat2(m[1][1], -m[0][1], 
     a10 * b10 - a11 * b08 + a13 * b06, a01 * b08 - a00 * b10 - a03 * b06, a30 * b04 - a31 * b02 + a33 * b00, a21 * b02 - a20 * b04 - a23 * b00,\
     a11 * b07 - a10 * b09 - a12 * b06, a00 * b09 - a01 * b07 + a02 * b06, a31 * b01 - a30 * b03 - a32 * b00, a20 * b03 - a21 * b01 + a22 * b00) / det; }\n";
 
+/// GLSL's `frexp`, which naga's frontend lacks: `x = m * 2^e` with `0.5 <= |m| < 1`.
+const FREXP: &str = "float hz_frexp(float x, out int e) { if (x == 0.0) { e = 0; return x; } \
+    e = int(floor(log2(abs(x)))) + 1; float m = x * exp2(float(-e)); \
+    if (abs(m) >= 1.0) { m *= 0.5; e += 1; } if (abs(m) < 0.5) { m *= 2.0; e -= 1; } return m; }\n\
+    vec2 hz_frexp(vec2 x, out ivec2 e) { int a, b; vec2 m = vec2(hz_frexp(x.x, a), hz_frexp(x.y, b)); e = ivec2(a, b); return m; }\n\
+    vec3 hz_frexp(vec3 x, out ivec3 e) { int a, b, c; vec3 m = vec3(hz_frexp(x.x, a), hz_frexp(x.y, b), hz_frexp(x.z, c)); e = ivec3(a, b, c); return m; }\n\
+    vec4 hz_frexp(vec4 x, out ivec4 e) { int a, b, c, d; vec4 m = vec4(hz_frexp(x.x, a), hz_frexp(x.y, b), hz_frexp(x.z, c), hz_frexp(x.w, d)); e = ivec4(a, b, c, d); return m; }\n";
+
+/// GLSL's `matrixCompMult`, which naga's frontend lacks: column by column.
+const MATRIX_COMP_MULT: &str = "mat2 hz_matrixCompMult(mat2 a, mat2 b) { return mat2(a[0] * b[0], a[1] * b[1]); }\n\
+    mat3 hz_matrixCompMult(mat3 a, mat3 b) { return mat3(a[0] * b[0], a[1] * b[1], a[2] * b[2]); }\n\
+    mat4 hz_matrixCompMult(mat4 a, mat4 b) { return mat4(a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]); }\n";
+
+/// `textureQueryLod(s, p)` from the texel footprint, as GL computes the level of detail: the
+/// call becomes `hz_textureQueryLod(vec2(textureSize(s, 0)), p)` (fragment stages only).
+const TEXTURE_QUERY_LOD: &str = "vec2 hz_textureQueryLod(vec2 size, vec2 p) { vec2 dx = dFdx(p * size); vec2 dy = dFdy(p * size); \
+    float lod = 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-20)); return vec2(max(lod, 0.0), lod); }\n";
+
 impl Stage<'_> {
+    /// Whether the stage's code calls `name`.
+    pub(super) fn calls(&self, name: &str) -> bool {
+        self.tokens.iter().any(|t| *t == name)
+    }
+
+    /// Whether the stage reads the compatibility profile's matrices (`gl_ModelViewMatrix`...,
+    /// `normalMatrix`, `ftransform()`).
+    pub(super) fn uses_matrices(&self) -> bool {
+        self.tokens.iter().any(|t| {
+            matches!(*t, "normalMatrix" | "ftransform")
+                || UNIFORM_STATE.iter().any(|b| t.starts_with(b))
+        })
+    }
+
     /// Declarations of ours this stage uses (after the uniform block, samplers and varyings).
     pub(super) fn prelude(&self) -> String {
-        let mut p = String::from(
-            "float hz_dot(float a, float b) { return a * b; }\n\
-             float hz_dot(vec2 a, vec2 b) { return dot(a, b); }\n\
-             float hz_dot(vec3 a, vec3 b) { return dot(a, b); }\n\
-             float hz_dot(vec4 a, vec4 b) { return dot(a, b); }\n\
-             float hz_modf(float x, out float i) { i = trunc(x); return x - i; }\n\
-             vec2 hz_modf(vec2 x, out vec2 i) { i = trunc(x); return x - i; }\n\
-             vec3 hz_modf(vec3 x, out vec3 i) { i = trunc(x); return x - i; }\n\
-             vec4 hz_modf(vec4 x, out vec4 i) { i = trunc(x); return x - i; }\n\
-             struct hz_FogParameters { vec4 color; float density; float start; float end; float scale; };\n\
-             hz_FogParameters hz_Fog;\n\
-             float hz_zero = 0.0;\n",
-        );
+        let mut p = String::from("float hz_zero = 0.0;\n");
+        if self.calls("dot") {
+            p.push_str(
+                "float hz_dot(float a, float b) { return a * b; }\n\
+                 float hz_dot(vec2 a, vec2 b) { return dot(a, b); }\n\
+                 float hz_dot(vec3 a, vec3 b) { return dot(a, b); }\n\
+                 float hz_dot(vec4 a, vec4 b) { return dot(a, b); }\n",
+            );
+        }
+        if self.calls("modf") {
+            p.push_str(
+                "float hz_modf(float x, out float i) { i = trunc(x); return x - i; }\n\
+                 vec2 hz_modf(vec2 x, out vec2 i) { i = trunc(x); return x - i; }\n\
+                 vec3 hz_modf(vec3 x, out vec3 i) { i = trunc(x); return x - i; }\n\
+                 vec4 hz_modf(vec4 x, out vec4 i) { i = trunc(x); return x - i; }\n",
+            );
+        }
+        if self.calls("gl_Fog") {
+            p.push_str(
+                "struct hz_FogParameters { vec4 color; float density; float start; float end; float scale; };\n\
+                 hz_FogParameters hz_Fog;\n",
+            );
+        }
         if self.inverse {
             p.push_str(INVERSE);
         }
-        if self.gbuffers {
-            // Set by our `main` from the frame's matrices (gbuffers.rs).
-            p.push_str(
-                "mat4 hz_ModelViewMatrix; mat4 hz_ProjectionMatrix; mat4 hz_ModelViewProjectionMatrix;\n\
-                 mat4 hz_ModelViewMatrixInverse; mat4 hz_ProjectionMatrixInverse; mat3 hz_NormalMatrix; mat4 hz_TextureMatrix[8];\n",
-            );
-        } else {
-            p.push_str(
-                "const mat4 hz_ModelViewMatrix = mat4(1.0); const mat4 hz_ProjectionMatrix = mat4(2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, -1.0, 0.0, 1.0);\n\
-                 const mat4 hz_ModelViewProjectionMatrix = hz_ProjectionMatrix; const mat4 hz_ModelViewMatrixInverse = mat4(1.0); const mat3 hz_NormalMatrix = mat3(1.0);\n\
-                 const mat4 hz_ProjectionMatrixInverse = mat4(0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.5, 0.5, 0.0, 1.0);\n\
-                 const mat4 hz_TextureMatrix[8] = mat4[8](mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0));\n",
-            );
+        if self.calls("frexp") {
+            p.push_str(FREXP);
+        }
+        if self.calls("matrixCompMult") {
+            p.push_str(MATRIX_COMP_MULT);
+        }
+        if self.kind == ShaderStage::Fragment && self.calls("textureQueryLod") {
+            p.push_str(TEXTURE_QUERY_LOD);
+        }
+        if (self.gbuffers && self.kind == ShaderStage::Vertex) || self.uses_matrices() {
+            if self.gbuffers {
+                // Set by our `main` from the frame's matrices (gbuffers.rs).
+                p.push_str(
+                    "mat4 hz_ModelViewMatrix; mat4 hz_ProjectionMatrix; mat4 hz_ModelViewProjectionMatrix;\n\
+                     mat4 hz_ModelViewMatrixInverse; mat4 hz_ProjectionMatrixInverse; mat3 hz_NormalMatrix;\n",
+                );
+                if self.calls("gl_TextureMatrix") {
+                    p.push_str("mat4 hz_TextureMatrix[8];\n");
+                }
+            } else {
+                p.push_str(
+                    "const mat4 hz_ModelViewMatrix = mat4(1.0); const mat4 hz_ProjectionMatrix = mat4(2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, -1.0, 0.0, 1.0);\n\
+                     const mat4 hz_ModelViewProjectionMatrix = hz_ProjectionMatrix; const mat4 hz_ModelViewMatrixInverse = mat4(1.0); const mat3 hz_NormalMatrix = mat3(1.0);\n\
+                     const mat4 hz_ProjectionMatrixInverse = mat4(0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.5, 0.5, 0.0, 1.0);\n",
+                );
+                if self.calls("gl_TextureMatrix") {
+                    p.push_str(
+                        "const mat4 hz_TextureMatrix[8] = mat4[8](mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0));\n",
+                    );
+                }
+            }
         }
         if self.kind == ShaderStage::Vertex {
             p.push_str(
-                "const vec2 hz_quad[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));\n\
-                 vec4 hz_Vertex; vec4 hz_Color; vec4 hz_SecondaryColor; vec3 hz_Normal; float hz_FogCoord; vec4 hz_ClipVertex;\n\
+                "vec4 hz_Vertex; vec4 hz_Color; vec4 hz_SecondaryColor; vec3 hz_Normal; float hz_FogCoord; vec4 hz_ClipVertex;\n\
                  vec4 hz_MultiTexCoord0; vec4 hz_MultiTexCoord1; vec4 hz_MultiTexCoord2; vec4 hz_MultiTexCoord3;\n\
                  vec4 hz_MultiTexCoord4; vec4 hz_MultiTexCoord5; vec4 hz_MultiTexCoord6; vec4 hz_MultiTexCoord7;\n",
             );
@@ -77,7 +136,9 @@ impl Stage<'_> {
             for (_, decl) in &self.frag_outs {
                 writeln!(p, "{decl}").unwrap();
             }
-            p.push_str("vec4 hz_FragCoord;\n");
+            if self.frag_coord {
+                p.push_str("vec4 hz_FragCoord;\n");
+            }
         }
         p
     }
@@ -88,7 +149,13 @@ impl Stage<'_> {
         samplers: &[Sampler],
         uniforms: &BTreeMap<String, String>,
     ) -> String {
-        let removed = |i: usize| self.removed.iter().any(|r| r.contains(&i));
+        // One flag per token: `removed` asks it for every token.
+        let mut removed_mask = vec![false; self.tokens.len()];
+        for r in &self.removed {
+            let end = r.end.min(removed_mask.len());
+            removed_mask[r.start.min(end)..end].fill(true);
+        }
+        let removed = |i: usize| removed_mask[i];
         let sampler_ty: HashMap<&str, &str> = samplers
             .iter()
             .map(|s| (s.name.as_str(), s.ty.as_str()))
@@ -96,16 +163,34 @@ impl Stage<'_> {
         let old = self.pp.version.as_ref().is_none_or(|(v, _)| *v < 400);
         let fragment = self.kind == ShaderStage::Fragment;
         let mut out = String::with_capacity(self.pp.code.len() + 1024);
-        // Per open bracket: the function called, and the closing text to add.
-        let mut calls: Vec<(&str, &str, usize)> = Vec::new();
+        // Per open bracket: the function called, the closing text to add, its commas so far,
+        // whether it samples a shadow sampler, and its argument count for overload lookup.
+        let mut calls: Vec<(&str, &str, usize, bool, usize)> = Vec::new();
         // Sampler parameters of the function being written: name → type.
         let mut params: HashMap<String, String> = HashMap::new();
         // Names of samplers a local variable or parameter of the function hides.
         let mut hidden: Vec<&str> = Vec::new();
         let mut depth = 0;
         let mut skip_until = 0;
-        let next = |i: usize| (i + 1..self.tokens.len()).find(|&j| significant(self.tokens[j]));
-        let prev = |i: usize| (0..i).rev().find(|&j| significant(self.tokens[j]));
+        let n_tok = self.tokens.len();
+        let mut next_sig = vec![usize::MAX; n_tok];
+        let mut prev_sig = vec![usize::MAX; n_tok];
+        let mut last = usize::MAX;
+        for i in (0..n_tok).rev() {
+            next_sig[i] = last;
+            if significant(self.tokens[i]) {
+                last = i;
+            }
+        }
+        last = usize::MAX;
+        for i in 0..n_tok {
+            prev_sig[i] = last;
+            if significant(self.tokens[i]) {
+                last = i;
+            }
+        }
+        let next = |i: usize| (next_sig[i] != usize::MAX).then(|| next_sig[i]);
+        let prev = |i: usize| (prev_sig[i] != usize::MAX).then(|| prev_sig[i]);
         for (i, &t) in self.tokens.iter().enumerate() {
             if i < skip_until {
                 continue;
@@ -155,21 +240,51 @@ impl Stage<'_> {
                 }
                 "(" => {
                     let callee = prev(i).map_or("", |j| self.tokens[j]);
-                    let close = if matches!(callee, "shadow2D" | "shadow2DLod" | "shadow2DProj") {
+                    let close = if matches!(
+                        callee,
+                        "shadow2D" | "shadow2DLod" | "shadow2DProj" | "shadow2DProjLod"
+                    ) {
                         ")"
                     } else {
                         ""
                     };
-                    calls.push((callee, close, 0));
+                    let first = next(i).map_or("", |j| self.tokens[j]);
+                    let shadow_type = |name: &str| {
+                        params
+                            .get(name)
+                            .map(String::as_str)
+                            .or_else(|| sampler_ty.get(name).copied())
+                            .is_some_and(|ty| ty.ends_with("Shadow"))
+                    };
+                    let biased = callee == "shadow2D"
+                        || (matches!(callee, "texture" | "texture2D") && shadow_type(first));
+                    let arity = self.call_arity(i);
+                    calls.push((callee, close, 0, biased, arity));
                 }
                 ")" => {
-                    if let Some((_, close, _)) = calls.pop() {
+                    if let Some((_, close, _, _, _)) = calls.pop() {
                         out.push_str(close);
                     }
                 }
                 "," => {
                     if let Some(c) = calls.last_mut() {
                         c.2 += 1;
+                        if c.0 == "textureQueryLod" && c.2 == 1 {
+                            out.push_str(", 0)),");
+                            continue;
+                        }
+                        // `texture(shadowtex0, uvz, bias)`: the bias goes, as depth
+                        // comparisons take none in naga; its lines stay.
+                        if c.3
+                            && c.2 == 2
+                            && let Some(close) = self.matching_close(i)
+                        {
+                            for skipped in &self.tokens[i..close] {
+                                out.extend(skipped.chars().filter(|&c| c == '\n'));
+                            }
+                            skip_until = close;
+                            continue;
+                        }
                     }
                 }
                 _ => {}
@@ -192,15 +307,22 @@ impl Stage<'_> {
             if t == "const" && depth > 0 && self.calls_not_constant(i) {
                 continue;
             }
-            // A function definition's sampler parameters: `sampler2D s` → `texture2D s, sampler hz_s_s`.
+            // A function definition or prototype's sampler parameters: `sampler2D s` → `texture2D s, sampler hz_s_s`,
+            // or an unnamed prototype parameter `sampler2D` → `texture2D, sampler`.
             if depth == 0 && is_sampler_type(t) && calls.len() == 1 {
-                if let Some(n) = next(i).filter(|&n| is_ident(self.tokens[n])) {
-                    let name = self.tokens[n];
-                    let (texture, sampler) = split_sampler(t);
-                    write!(out, "{texture} {name}, {sampler} hz_s_{name}").unwrap();
-                    params.insert(name.to_owned(), t.to_owned());
-                    skip_until = n + 1;
-                    continue;
+                let (texture, sampler) = split_sampler(t);
+                match next(i).map(|n| (n, self.tokens[n])) {
+                    Some((n, name)) if is_ident(name) => {
+                        write!(out, "{texture} {name}, {sampler} hz_s_{name}").unwrap();
+                        params.insert(name.to_owned(), t.to_owned());
+                        skip_until = n + 1;
+                        continue;
+                    }
+                    Some((_, "," | ")")) => {
+                        write!(out, "{texture}, {sampler}").unwrap();
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             // `float specular`: a variable of the same name as a sampler, from here to the
@@ -211,7 +333,9 @@ impl Stage<'_> {
                     out.push_str(t);
                     continue;
                 }
-                if before.is_some_and(|b| is_ident(b) && !matches!(b, "return" | "case" | "else" | "in" | "out" | "inout")) {
+                if before.is_some_and(|b| {
+                    is_ident(b) && !matches!(b, "return" | "case" | "else" | "in" | "out" | "inout")
+                }) {
                     hidden.push(t);
                 }
             }
@@ -224,9 +348,9 @@ impl Stage<'_> {
                 .map(String::as_str)
                 .or_else(|| sampler_ty.get(t).copied());
             if let Some(ty) = sampler {
-                let as_argument = calls.last().is_some_and(|(callee, _, arg)| {
+                let as_argument = calls.last().is_some_and(|(callee, _, arg, _, arity)| {
                     self.sampler_functions
-                        .get(*callee)
+                        .get(&((*callee).to_owned(), *arity))
                         .is_some_and(|p| p.get(*arg) == Some(&true))
                 }) && prev(i)
                     .is_some_and(|j| matches!(self.tokens[j], "(" | ","));
@@ -247,29 +371,48 @@ impl Stage<'_> {
                 // unreachable but half-built (a module that fails validation): behind an `if`
                 // it stays reachable as far as naga knows.
                 "discard" => Some(
-                    if next(i).and_then(&next).is_some_and(|k| self.tokens[k] == "else") {
+                    if next(i)
+                        .and_then(&next)
+                        .is_some_and(|k| self.tokens[k] == "else")
+                    {
                         "{ if (true) discard; }".into()
                     } else {
                         "if (true) discard".into()
                     },
                 ),
                 "return" if next(i).is_some_and(|j| self.tokens[j] == ";") => Some(
-                    if next(i).and_then(&next).is_some_and(|k| self.tokens[k] == "else") {
+                    if next(i)
+                        .and_then(&next)
+                        .is_some_and(|k| self.tokens[k] == "else")
+                    {
                         "{ if (true) return; }".into()
                     } else {
                         "if (true) return".into()
                     },
                 ),
                 "dot" if called => Some("hz_dot".into()),
-                "normalMatrix" if !uniforms.contains_key("normalMatrix") => Some("hz_NormalMatrix".into()),
+                "normalMatrix" if !uniforms.contains_key("normalMatrix") => {
+                    Some("hz_NormalMatrix".into())
+                }
                 // GLSL's `modf`, which naga's frontend lacks.
                 "modf" if called => Some("hz_modf".into()),
+                "frexp" if called => Some("hz_frexp".into()),
+                "matrixCompMult" if called => Some("hz_matrixCompMult".into()),
+                "textureQueryLod" | "textureQueryLOD" if called && fragment => {
+                    // `(` is written here; the first argument's comma closes `textureSize`.
+                    let open = next(i).expect("called");
+                    calls.push(("textureQueryLod", "", 0, false, 2));
+                    skip_until = open + 1;
+                    Some("hz_textureQueryLod(vec2(textureSize(".into())
+                }
                 // Matrix inverse, which naga writes for neither Metal nor WGSL.
                 "inverse" if called && self.inverse => Some("hz_inverse".into()),
                 "texture2D" | "texture1D" | "texture3D" | "textureCube" if called => {
                     Some("texture".into())
                 }
-                "texture2DLod" | "texture3DLod" | "texture2DLodARB" | "textureCubeLod"
+                "texture1DLod" | "texture2DLod" | "texture3DLod" | "textureCubeLod"
+                | "texture1DLodARB" | "texture2DLodARB" | "texture3DLodARB"
+                | "textureCubeLodARB"
                     if called =>
                 {
                     Some("textureLod".into())
@@ -278,11 +421,27 @@ impl Stage<'_> {
                 "texelFetch1D" | "texelFetch2D" | "texelFetch3D" if called => {
                     Some("texelFetch".into())
                 }
-                "texture2DProj" if called => Some("textureProj".into()),
-                "texture2DGrad" | "texture2DGradARB" if called => Some("textureGrad".into()),
+                "texture1DProj" | "texture2DProj" | "texture3DProj" if called => {
+                    Some("textureProj".into())
+                }
+                "texture1DProjLod" | "texture2DProjLod" | "texture3DProjLod" if called => {
+                    Some("textureProjLod".into())
+                }
+                "texture2DProjGrad" | "texture2DProjGradARB" if called => {
+                    Some("textureProjGrad".into())
+                }
+                "texture1DGrad" | "texture2DGrad" | "texture3DGrad" | "textureCubeGrad"
+                | "texture1DGradARB" | "texture2DGradARB" | "texture3DGradARB"
+                | "textureCubeGradARB"
+                    if called =>
+                {
+                    Some("textureGrad".into())
+                }
+                "textureSize2D" if called => Some("textureSize".into()),
                 "shadow2D" if called => Some("vec4(texture".into()),
                 "shadow2DLod" if called => Some("vec4(textureLod".into()),
                 "shadow2DProj" if called => Some("vec4(textureProj".into()),
+                "shadow2DProjLod" if called => Some("vec4(textureProjLod".into()),
                 "ftransform" if called => {
                     // `ftransform()` → the product it stands for; its `()` stays as a no-op call... so skip it.
                     let close = next(i).and_then(next);
@@ -368,6 +527,42 @@ impl Stage<'_> {
                 ")" | "]" | "}" => depth -= 1,
                 "," if depth == 0 => args += 1,
                 _ if significant(t) => any = true,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Number of top-level arguments in the `(...)` call whose `(` is at `open`.
+    fn call_arity(&self, open: usize) -> usize {
+        let mut depth = 0usize;
+        let mut commas = 0usize;
+        let mut any = false;
+        for &t in self.tokens.iter().skip(open + 1) {
+            match t {
+                "(" | "[" | "{" => {
+                    depth += 1;
+                    any = true;
+                }
+                ")" if depth == 0 => return if any { commas + 1 } else { 0 },
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "," if depth == 0 => commas += 1,
+                _ if significant(t) => any = true,
+                _ => {}
+            }
+        }
+        0
+    }
+
+    /// The `)` that closes the call whose argument list holds the token at `from`.
+    pub(super) fn matching_close(&self, from: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (j, &t) in self.tokens.iter().enumerate().skip(from) {
+            match t {
+                "(" | "[" | "{" => depth += 1,
+                ")" if depth == 0 => return Some(j),
+                ")" | "]" | "}" => depth = depth.checked_sub(1)?,
+                ";" if depth == 0 => return None,
                 _ => {}
             }
         }
