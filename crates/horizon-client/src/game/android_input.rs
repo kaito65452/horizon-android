@@ -1018,10 +1018,10 @@ impl Game<'_> {
                     self.pad.touch.settings.svc_enabled = next;
                     let _ = self.pad.touch.settings.save();
                     self.settings.touch = self.pad.touch.settings.clone();
-                    self.voice.set_feature_enabled(next);
-                    if next && self.remote.is_some() {
-                        self.initiate_voice_handshake();
-                    }
+                    horizon_client::android_runtime::set_experimental_svc(
+                        next,
+                        horizon_client::android_runtime::experimental_svc_rnnoise(),
+                    );
                 }
                 InGameMenuAction::SendCustomInput(token) => {
                     self.android_sync_pointer();

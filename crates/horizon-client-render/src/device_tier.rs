@@ -150,6 +150,42 @@ pub fn is_capable_high_end_gpu(gpu_name: &str, max_texture_dimension_2d: u32) ->
     false
 }
 
+/// ARM Mali family classification for shader pack compilation and runtime format decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaliProfile {
+    pub is_mali: bool,
+    /// Bifrost architecture (`Mali-G76`, `Mali-G72`, `Mali-G52`...): keeping register/TLS pressure
+    /// low and downgrading `Rgba32Float` storage/targets to `Rgba16Float` avoids hardware stalls.
+    pub is_bifrost: bool,
+}
+
+fn has_mali_model(lower: &str, token: &str) -> bool {
+    lower.match_indices(token).any(|(idx, _)| {
+        let prev_ok = idx == 0 || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        let next_ok = !lower
+            .as_bytes()
+            .get(idx + token.len())
+            .is_some_and(u8::is_ascii_digit);
+        prev_ok && next_ok
+    })
+}
+
+/// Identifies ARM Mali / Immortalis adapters by PCI vendor id (`0x13B5`) or adapter name.
+pub fn mali_profile(vendor_id: u32, adapter_name: &str) -> MaliProfile {
+    let lower = adapter_name.to_ascii_lowercase();
+    let is_mali = vendor_id == horizon_shaders::vendor::ARM
+        || lower.contains("mali")
+        || lower.contains("immortalis");
+    let is_bifrost = is_mali
+        && ["g76", "g72", "g71", "g52", "g51", "g31"]
+            .into_iter()
+            .any(|m| has_mali_model(&lower, m));
+    MaliProfile {
+        is_mali,
+        is_bifrost,
+    }
+}
+
 /// Classifies device tier given available RAM in KiB and optional GPU characteristics.
 pub fn classify_tier(ram_kib: Option<u64>, gpu: Option<(&str, u32)>) -> DeviceTier {
     let ram = match ram_kib {
@@ -221,5 +257,33 @@ Buffers:          124912 kB
         assert!(is_capable_high_end_gpu("Samsung Xclipse 940", 16384));
         assert!(!is_capable_high_end_gpu("Adreno (TM) 610", 8192));
         assert!(!is_capable_high_end_gpu("Mali-G52", 4096));
+        assert_eq!(
+            mali_profile(horizon_shaders::vendor::ARM, "Mali-G76 MP12"),
+            MaliProfile {
+                is_mali: true,
+                is_bifrost: true,
+            }
+        );
+        assert_eq!(
+            mali_profile(0, "Immortalis-G720"),
+            MaliProfile {
+                is_mali: true,
+                is_bifrost: false,
+            }
+        );
+        assert_eq!(
+            mali_profile(horizon_shaders::vendor::ARM, "Mali-G710"),
+            MaliProfile {
+                is_mali: true,
+                is_bifrost: false,
+            }
+        );
+        assert_eq!(
+            mali_profile(horizon_shaders::vendor::QUALCOMM, "Adreno (TM) 740"),
+            MaliProfile {
+                is_mali: false,
+                is_bifrost: false,
+            }
+        );
     }
 }

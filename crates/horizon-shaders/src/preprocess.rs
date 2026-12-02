@@ -68,6 +68,7 @@ pub fn preprocess(pack: &Pack, path: &str, macros: &Macros) -> Preprocessed {
         out: Preprocessed::default(),
         code: Vec::new(),
         texts: HashMap::new(),
+        line_macro: false,
     };
     run.file(path, 0, Origin::default());
     if run.conditionals.open() {
@@ -85,6 +86,8 @@ struct Run<'p> {
     code: Vec<String>,
     /// Files already read: a guarded header is included many times.
     texts: HashMap<String, Option<String>>,
+    /// Whether a `#define` body names `__LINE__`: lines then update it even when they do not.
+    line_macro: bool,
 }
 
 impl Run<'_> {
@@ -110,8 +113,9 @@ impl Run<'_> {
         while n < lines.len() {
             let first = n;
             let mut line = lines[n].to_owned();
-            while line.ends_with('\\') && n + 1 < lines.len() {
-                line.pop();
+            // A `\` may be followed by the blanks a stripped comment left.
+            while line.trim_end().ends_with('\\') && n + 1 < lines.len() {
+                line.truncate(line.trim_end().len() - 1);
                 n += 1;
                 line.push_str(lines[n]);
             }
@@ -153,7 +157,9 @@ impl Run<'_> {
     fn line(&mut self, line: &str, origin: Origin, path: &str, depth: usize) {
         let Some(after) = line.trim_start().strip_prefix('#') else {
             let code = if self.conditionals.active() {
-                self.macros.define("__LINE__", origin.line.to_string());
+                if self.line_macro || line.contains("__LINE__") {
+                    self.macros.define("__LINE__", origin.line.to_string());
+                }
                 self.macros.expand(line)
             } else {
                 String::new()
@@ -213,6 +219,7 @@ impl Run<'_> {
         if name.is_empty() {
             return self.diagnose(origin, "`#define` without a name");
         }
+        self.line_macro |= tail.contains("__LINE__");
         if let Some(params) = tail.strip_prefix('(') {
             let Some((params, body)) = params.split_once(')') else {
                 return self.diagnose(origin, &format!("`#define {name}(` without `)`"));

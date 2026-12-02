@@ -46,6 +46,29 @@ pub enum Value {
     I([i32; 3]),
 }
 
+/// Pre-decoded GLSL uniform type for std140 UBO packing (avoids string parsing every frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UniformType {
+    Scalar(bool),
+    Vec(bool, u8),
+    Mat3,
+    Mat4,
+}
+
+impl UniformType {
+    pub fn parse(ty: &str) -> Self {
+        let ints = matches!(ty, "int" | "bool" | "uint") || ty.starts_with(['i', 'u']);
+        match ty {
+            "mat4" => Self::Mat4,
+            "mat3" => Self::Mat3,
+            t => match t.as_bytes().last() {
+                Some(n @ b'2'..=b'4') if t.contains("vec") => Self::Vec(ints, *n - b'0'),
+                _ => Self::Scalar(ints),
+            },
+        }
+    }
+}
+
 impl Value {
     fn f(v: &[f32]) -> Self {
         let mut a = [0.0; 16];
@@ -58,9 +81,12 @@ impl Value {
         Value::I(a)
     }
 
-    /// Writes the value as the type the pack declared, at `offset` of a std140 block.
-    pub fn write(&self, ty: &str, out: &mut [u8], offset: usize) {
-        let ints = matches!(ty, "int" | "bool" | "uint") || ty.starts_with(['i', 'u']);
+    /// Writes the value using a pre-decoded `UniformType` at `offset` of a std140 block.
+    pub fn write_typed(&self, ty: UniformType, out: &mut [u8], offset: usize) {
+        let ints = match ty {
+            UniformType::Scalar(ints) | UniformType::Vec(ints, _) => ints,
+            UniformType::Mat3 | UniformType::Mat4 => false,
+        };
         let (floats, integers): ([f32; 16], [i32; 16]) = match *self {
             Value::F(f) => (f, f.map(|v| v as i32)),
             Value::I(i) => {
@@ -74,8 +100,8 @@ impl Value {
             }
         };
         let count = match ty {
-            "mat4" => 16,
-            "mat3" => {
+            UniformType::Mat4 => 16,
+            UniformType::Mat3 => {
                 // std140: three columns, each padded to a vec4, from the mat4's upper left.
                 for c in 0..3 {
                     let column: [f32; 3] = std::array::from_fn(|r| floats[c * 4 + r]);
@@ -83,16 +109,19 @@ impl Value {
                 }
                 return;
             }
-            t => match t.as_bytes().last() {
-                Some(n @ b'2'..=b'4') if t.contains("vec") => (n - b'0') as usize,
-                _ => 1,
-            },
+            UniformType::Vec(_, n) => usize::from(n),
+            UniformType::Scalar(_) => 1,
         };
         if ints {
             put(out, offset, bytemuck::cast_slice(&integers[..count]));
         } else {
             put(out, offset, bytemuck::cast_slice(&floats[..count]));
         }
+    }
+
+    /// Writes the value as the type the pack declared, at `offset` of a std140 block.
+    pub fn write(&self, ty: &str, out: &mut [u8], offset: usize) {
+        self.write_typed(UniformType::parse(ty), out, offset);
     }
 }
 
@@ -102,97 +131,136 @@ fn put(out: &mut [u8], offset: usize, bytes: &[u8]) {
     }
 }
 
-/// The uniforms provided, in the order of [`FrameUniforms::values`].
-pub const NAMES: &[&str] = &[
-    "cameraPosition",
-    "previousCameraPosition",
-    "eyeAltitude",
-    "upPosition",
-    "sunPosition",
-    "moonPosition",
-    "shadowLightPosition",
-    "sunAngle",
-    "shadowAngle",
-    "worldTime",
-    "worldDay",
-    "moonPhase",
-    "frameCounter",
-    "frameTime",
-    "frameTimeCounter",
-    "viewWidth",
-    "viewHeight",
-    "aspectRatio",
-    "near",
-    "far",
-    "rainStrength",
-    "wetness",
-    "thunderStrength",
-    "fogColor",
-    "skyColor",
-    "fogMode",
-    "fogStart",
-    "fogEnd",
-    "fogDensity",
-    "fogShape",
-    "isEyeInWater",
-    "blindness",
-    "nightVision",
-    "darknessFactor",
-    "darknessLightFactor",
-    "screenBrightness",
-    "hideGUI",
-    "eyeBrightness",
-    "eyeBrightnessSmooth",
-    "heldItemId",
-    "heldItemId2",
-    "heldBlockLightValue",
-    "heldBlockLightValue2",
-    "renderStage",
-    "biome",
-    "biome_category",
-    "biome_precipitation",
-    "temperature",
-    "rainfall",
-    "gbufferModelView",
-    "gbufferModelViewInverse",
-    "gbufferProjection",
-    "gbufferProjectionInverse",
-    "gbufferPreviousModelView",
-    "gbufferPreviousProjection",
-    "atlasSize",
-    "shadowModelView",
-    "shadowModelViewInverse",
-    "shadowProjection",
-    "shadowProjectionInverse",
-    "cameraPositionInt",
-    "cameraPositionFract",
-    "previousCameraPositionInt",
-    "previousCameraPositionFract",
-    "eyePosition",
-    "relativeEyePosition",
-    "playerLookVector",
-    "playerBodyVector",
-    "firstPersonCamera",
-    "endFlashIntensity",
-    "endFlashPosition",
-    "bedrockLevel",
-    "cloudHeight",
-    "isRightHanded",
-    "dhNearPlane",
-    "dhFarPlane",
-    "dhRenderDistance",
-    "currentPlayerArmor",
-    "maxBlindnessDarkness",
-    "isEyeInCave",
-    "lightningBoltPosition",
-    "normalMatrix",
-    "isNether",
-    "is_on_ground",
-    "heightLimit",
-    "logicalHeightLimit",
-    "hasSkylight",
-    "hasCeiling",
-];
+macro_rules! uniform_table {
+    ($($variant:ident = $name:literal => $comps:expr),* $(,)?) => {
+        #[allow(non_camel_case_types)]
+        #[repr(usize)]
+        #[derive(Clone, Copy)]
+        enum UniformId { $($variant,)* }
+
+        /// The uniforms provided, in the order of [`FrameUniforms::values`].
+        pub const NAMES: &[&str] = &[$($name),*];
+
+        /// The position of `name` in [`NAMES`].
+        pub fn index(name: &str) -> Option<usize> {
+            Some(match name {
+                $($name => UniformId::$variant as usize,)*
+                _ => return None,
+            })
+        }
+
+        /// How many components the uniform `name` has (16 for a matrix).
+        fn components(name: &str) -> usize {
+            match name {
+                $($name => $comps,)*
+                _ => 1,
+            }
+        }
+    };
+}
+
+uniform_table! {
+    cameraPosition = "cameraPosition" => 3,
+    previousCameraPosition = "previousCameraPosition" => 3,
+    eyeAltitude = "eyeAltitude" => 1,
+    upPosition = "upPosition" => 3,
+    sunPosition = "sunPosition" => 3,
+    moonPosition = "moonPosition" => 3,
+    shadowLightPosition = "shadowLightPosition" => 3,
+    sunAngle = "sunAngle" => 1,
+    shadowAngle = "shadowAngle" => 1,
+    worldTime = "worldTime" => 1,
+    worldDay = "worldDay" => 1,
+    moonPhase = "moonPhase" => 1,
+    frameCounter = "frameCounter" => 1,
+    frameTime = "frameTime" => 1,
+    frameTimeCounter = "frameTimeCounter" => 1,
+    viewWidth = "viewWidth" => 1,
+    viewHeight = "viewHeight" => 1,
+    aspectRatio = "aspectRatio" => 1,
+    near = "near" => 1,
+    far = "far" => 1,
+    rainStrength = "rainStrength" => 1,
+    wetness = "wetness" => 1,
+    thunderStrength = "thunderStrength" => 1,
+    fogColor = "fogColor" => 3,
+    skyColor = "skyColor" => 3,
+    fogMode = "fogMode" => 1,
+    fogStart = "fogStart" => 1,
+    fogEnd = "fogEnd" => 1,
+    fogDensity = "fogDensity" => 1,
+    fogShape = "fogShape" => 1,
+    isEyeInWater = "isEyeInWater" => 1,
+    blindness = "blindness" => 1,
+    nightVision = "nightVision" => 1,
+    darknessFactor = "darknessFactor" => 1,
+    darknessLightFactor = "darknessLightFactor" => 1,
+    screenBrightness = "screenBrightness" => 1,
+    hideGUI = "hideGUI" => 1,
+    eyeBrightness = "eyeBrightness" => 2,
+    eyeBrightnessSmooth = "eyeBrightnessSmooth" => 2,
+    heldItemId = "heldItemId" => 1,
+    heldItemId2 = "heldItemId2" => 1,
+    heldBlockLightValue = "heldBlockLightValue" => 1,
+    heldBlockLightValue2 = "heldBlockLightValue2" => 1,
+    renderStage = "renderStage" => 1,
+    biome = "biome" => 1,
+    biome_category = "biome_category" => 1,
+    biome_precipitation = "biome_precipitation" => 1,
+    temperature = "temperature" => 1,
+    rainfall = "rainfall" => 1,
+    gbufferModelView = "gbufferModelView" => 16,
+    gbufferModelViewInverse = "gbufferModelViewInverse" => 16,
+    gbufferProjection = "gbufferProjection" => 16,
+    gbufferProjectionInverse = "gbufferProjectionInverse" => 16,
+    gbufferPreviousModelView = "gbufferPreviousModelView" => 16,
+    gbufferPreviousModelViewInverse = "gbufferPreviousModelViewInverse" => 16,
+    gbufferPreviousProjection = "gbufferPreviousProjection" => 16,
+    gbufferPreviousProjectionInverse = "gbufferPreviousProjectionInverse" => 16,
+    atlasSize = "atlasSize" => 2,
+    shadowModelView = "shadowModelView" => 16,
+    shadowModelViewInverse = "shadowModelViewInverse" => 16,
+    shadowProjection = "shadowProjection" => 16,
+    shadowProjectionInverse = "shadowProjectionInverse" => 16,
+    shadowDistance = "shadowDistance" => 1,
+    cameraPositionInt = "cameraPositionInt" => 3,
+    cameraPositionFract = "cameraPositionFract" => 3,
+    previousCameraPositionInt = "previousCameraPositionInt" => 3,
+    previousCameraPositionFract = "previousCameraPositionFract" => 3,
+    eyePosition = "eyePosition" => 3,
+    relativeEyePosition = "relativeEyePosition" => 3,
+    playerLookVector = "playerLookVector" => 3,
+    playerBodyVector = "playerBodyVector" => 3,
+    firstPersonCamera = "firstPersonCamera" => 1,
+    endFlashIntensity = "endFlashIntensity" => 1,
+    endFlashPosition = "endFlashPosition" => 3,
+    bedrockLevel = "bedrockLevel" => 1,
+    cloudHeight = "cloudHeight" => 1,
+    isRightHanded = "isRightHanded" => 1,
+    dhNearPlane = "dhNearPlane" => 1,
+    dhFarPlane = "dhFarPlane" => 1,
+    dhRenderDistance = "dhRenderDistance" => 1,
+    currentPlayerArmor = "currentPlayerArmor" => 1,
+    maxBlindnessDarkness = "maxBlindnessDarkness" => 1,
+    isEyeInCave = "isEyeInCave" => 1,
+    lightningBoltPosition = "lightningBoltPosition" => 4,
+    normalMatrix = "normalMatrix" => 16,
+    isNether = "isNether" => 1,
+    is_on_ground = "is_on_ground" => 1,
+    isOnGround = "isOnGround" => 1,
+    heightLimit = "heightLimit" => 1,
+    logicalHeightLimit = "logicalHeightLimit" => 1,
+    hasSkylight = "hasSkylight" => 1,
+    hasCeiling = "hasCeiling" => 1,
+    sunElevation = "sunElevation" => 1,
+    centerDepthSmooth = "centerDepthSmooth" => 1,
+    biomeCategory = "biomeCategory" => 1,
+    biomePrecipitation = "biomePrecipitation" => 1,
+    currentRenderedItemId = "currentRenderedItemId" => 1,
+    alphaTestRef = "alphaTestRef" => 1,
+    playerMood = "playerMood" => 1,
+    constantMood = "constantMood" => 1,
+}
 
 /// Values carried from frame to frame.
 pub struct FrameUniforms {
@@ -205,8 +273,13 @@ pub struct FrameUniforms {
     previous: Option<(glam::DVec3, Mat4, Mat4)>,
     wetness: f32,
     eye_smooth: [f32; 2],
+    center_depth: f32,
+    /// `centerDepthHalflife` from `Config`.
+    pub center_depth_halflife: f32,
     /// The pack's shadow settings (7.1).
     pub shadow: Shadow,
+    /// Scratch buffer reused by `eval_custom` across frames.
+    custom_scratch: Vec<horizon_shaders::Val>,
 }
 
 impl Default for FrameUniforms {
@@ -220,7 +293,10 @@ impl Default for FrameUniforms {
             previous: None,
             wetness: 0.0,
             eye_smooth: [0.0; 2],
+            center_depth: 0.5,
+            center_depth_halflife: 1.0,
             shadow: Shadow::default(),
+            custom_scratch: Vec::new(),
         }
     }
 }
@@ -330,8 +406,7 @@ impl FrameUniforms {
         );
         let camera = frame.camera.as_vec3();
         let (previous_exact, previous_view, previous_projection) =
-            self.previous
-                .unwrap_or((glam::DVec3::ZERO, Mat4::ZERO, Mat4::ZERO));
+            self.previous.unwrap_or((frame.camera, view, projection));
         let previous_camera = previous_exact.as_vec3();
         self.previous = Some((frame.camera, view, projection));
         // The camera's whole blocks and the rest, exact however far from the origin.
@@ -351,8 +426,16 @@ impl FrameUniforms {
         let sun_angle = (frame.sky.sun_angle / 360.0 + 0.25).rem_euclid(1.0);
         let day = sun_angle < 0.5;
         let tilt = self.shadow.sun_path_rotation;
-        let sun = to_view(body(frame.sky.sun_angle, tilt));
+        let sun_world = body(frame.sky.sun_angle, tilt);
+        let sun = to_view(sun_world);
         let moon = to_view(body(frame.sky.moon_angle, tilt));
+        let sun_elevation = sun_world.normalize_or_zero().y;
+        self.center_depth = smooth(
+            self.center_depth,
+            0.5,
+            self.center_depth_halflife.max(1e-3),
+            dt,
+        );
         // Half-lives are given in ticks (7.2); smoothing runs per frame in seconds (OQ-26).
         let half_life = if inputs.rain > self.wetness {
             600.0
@@ -421,9 +504,9 @@ impl FrameUniforms {
                 "viewHeight" => Value::f(&[size[1] as f32]),
                 "aspectRatio" => Value::f(&[aspect]),
                 "near" => Value::f(&[0.05]),
-                // Match the perspective far plane so shaders reconstructing linear depth from depthtex0
-                // or fading shadows at `far` never cut off at 15 blocks on mobile render distances.
-                "far" => Value::f(&[frame.depth_far.max(frame.detail_distance)]),
+                // Match `gbufferProjection`'s exact far plane so shaders reconstructing linear
+                // depth from `depthtex0` or `gbufferProjectionInverse` agree with `far`.
+                "far" => Value::f(&[frame.depth_far]),
                 "rainStrength" => Value::f(&[inputs.rain]),
                 "wetness" => Value::f(&[self.wetness]),
                 "thunderStrength" => Value::f(&[inputs.thunder]),
@@ -444,8 +527,10 @@ impl FrameUniforms {
                 "hideGUI" => Value::i(&[inputs.hide_gui as i32]),
                 "eyeBrightness" => Value::i(&eye.map(|v| v as i32)),
                 "biome" => Value::i(&[inputs.biome]),
-                "biome_category" => Value::i(&[inputs.biome_category]),
-                "biome_precipitation" => Value::i(&[inputs.biome_precipitation]),
+                "biome_category" | "biomeCategory" => Value::i(&[inputs.biome_category]),
+                "biome_precipitation" | "biomePrecipitation" => {
+                    Value::i(&[inputs.biome_precipitation])
+                }
                 "temperature" => Value::f(&[inputs.temperature]),
                 "rainfall" => Value::f(&[inputs.rainfall]),
                 "eyeBrightnessSmooth" => Value::i(&self.eye_smooth.map(|v| v.round() as i32)),
@@ -454,7 +539,15 @@ impl FrameUniforms {
                 "gbufferProjection" => m4(projection),
                 "gbufferProjectionInverse" => m4(projection.inverse()),
                 "gbufferPreviousModelView" => m4(previous_view),
+                "gbufferPreviousModelViewInverse" => m4(previous_view.inverse()),
                 "gbufferPreviousProjection" => m4(previous_projection),
+                "gbufferPreviousProjectionInverse" => m4(previous_projection.inverse()),
+                "shadowDistance" => Value::f(&[self.shadow.distance]),
+                "sunElevation" => Value::f(&[sun_elevation]),
+                "centerDepthSmooth" => Value::f(&[self.center_depth]),
+                "currentRenderedItemId" => Value::i(&[inputs.held_items[0]]),
+                "alphaTestRef" => Value::f(&[0.1]),
+                "playerMood" | "constantMood" => Value::f(&[0.0]),
                 "heldItemId" => Value::i(&[inputs.held_items[0]]),
                 "heldItemId2" => Value::i(&[inputs.held_items[1]]),
                 "heldBlockLightValue" => Value::i(&[inputs.held_light[0]]),
@@ -473,9 +566,11 @@ impl FrameUniforms {
                 "lightningBoltPosition" => Value::f(&[0.0, 10000.0, 0.0, 0.0]),
                 "normalMatrix" => m4(view),
                 "isNether" => Value::i(&[i32::from(inputs.biome_category == 16)]),
-                "is_on_ground" => Value::i(&[1]),
+                "is_on_ground" | "isOnGround" => Value::i(&[1]),
                 "heightLimit" | "logicalHeightLimit" => Value::i(&[384]),
-                "hasSkylight" => Value::i(&[i32::from(inputs.biome_category != 16 && inputs.biome_category != 8)]),
+                "hasSkylight" => Value::i(&[i32::from(
+                    inputs.biome_category != 16 && inputs.biome_category != 8,
+                )]),
                 "hasCeiling" => Value::i(&[i32::from(inputs.biome_category == 16)]),
                 // renderStage is NONE outside gbuffers draws.
                 _ => Value::i(&[0]),
@@ -518,41 +613,13 @@ impl FrameUniforms {
             Some(Value::F(f)) => f64::from(f[0]),
             _ => 0.0,
         };
-        let out = custom.eval(dt, &builtin);
-        self.values
-            .extend(out.iter().map(|v| Value::f(&v.v.map(|x| x as f32)[..v.n])));
+        custom.eval_into(dt, &mut self.custom_scratch, &builtin);
+        self.values.extend(
+            self.custom_scratch
+                .iter()
+                .map(|v| Value::f(&v.v.map(|x| x as f32)[..v.n])),
+        );
     }
-}
-
-/// How many components the uniform `name` has (16 for a matrix).
-fn components(name: &str) -> usize {
-    match name {
-        "cameraPosition"
-        | "previousCameraPosition"
-        | "cameraPositionInt"
-        | "cameraPositionFract"
-        | "previousCameraPositionInt"
-        | "previousCameraPositionFract"
-        | "eyePosition"
-        | "relativeEyePosition"
-        | "playerLookVector"
-        | "playerBodyVector"
-        | "upPosition"
-        | "sunPosition"
-        | "moonPosition"
-        | "shadowLightPosition"
-        | "fogColor"
-        | "skyColor" => 3,
-        "lightningBoltPosition" => 4,
-        "eyeBrightness" | "eyeBrightnessSmooth" | "atlasSize" => 2,
-        n if n == "normalMatrix" || n.starts_with("gbuffer") || n.starts_with("shadow") && n != "shadowAngle" => 16,
-        _ => 1,
-    }
-}
-
-/// The position of `name` in [`NAMES`].
-pub fn index(name: &str) -> Option<usize> {
-    NAMES.iter().position(|n| *n == name)
 }
 
 #[cfg(test)]
@@ -641,5 +708,35 @@ mod tests {
             origin.abs_diff_eq(Vec3::new(-0.5, 1.38, 2.5), 1e-3),
             "{origin}"
         );
+    }
+
+    #[test]
+    fn typed_writes_and_iris_uniform_table_stay_consistent() {
+        let mut out = vec![0u8; 48];
+        let m: Vec<f32> = (1..=16).map(|i| i as f32).collect();
+        Value::f(&m).write_typed(UniformType::parse("mat3"), &mut out, 0);
+        // Column 0 starts at byte 0; column 1 starts at byte 16 (std140 vec4 stride), skipping pad word.
+        assert_eq!(f32::from_ne_bytes(out[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_ne_bytes(out[12..16].try_into().unwrap()), 0.0);
+        assert_eq!(f32::from_ne_bytes(out[16..20].try_into().unwrap()), 5.0);
+        assert_eq!(f32::from_ne_bytes(out[32..36].try_into().unwrap()), 9.0);
+
+        for name in [
+            "gbufferPreviousModelViewInverse",
+            "gbufferPreviousProjectionInverse",
+            "shadowDistance",
+            "sunElevation",
+            "centerDepthSmooth",
+            "isOnGround",
+            "biomeCategory",
+            "biomePrecipitation",
+            "currentRenderedItemId",
+            "alphaTestRef",
+            "playerMood",
+            "constantMood",
+        ] {
+            let idx = index(name).expect(name);
+            assert_eq!(NAMES[idx], name);
+        }
     }
 }

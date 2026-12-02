@@ -17,24 +17,42 @@ use crate::{
 
 impl ParsingContext<'_> {
     pub fn peek_parameter_qualifier(&mut self, frontend: &mut Frontend) -> bool {
-        self.peek(frontend).is_some_and(|t| match t.value {
-            TokenValue::In | TokenValue::Out | TokenValue::InOut | TokenValue::Const => true,
-            _ => false,
+        self.peek(frontend).is_some_and(|t| {
+            matches!(
+                t.value,
+                TokenValue::In
+                    | TokenValue::Out
+                    | TokenValue::InOut
+                    | TokenValue::Const
+                    | TokenValue::PrecisionQualifier(_)
+                    | TokenValue::MemoryQualifier(_)
+                    | TokenValue::Restrict
+            )
         })
     }
 
     /// Returns the parsed `ParameterQualifier` or `ParameterQualifier::In`
     pub fn parse_parameter_qualifier(&mut self, frontend: &mut Frontend) -> ParameterQualifier {
-        if self.peek_parameter_qualifier(frontend) {
+        let mut is_const = false;
+        let mut dir = None;
+        while self.peek_parameter_qualifier(frontend) {
             match self.bump(frontend).unwrap().value {
-                TokenValue::In => ParameterQualifier::In,
-                TokenValue::Out => ParameterQualifier::Out,
-                TokenValue::InOut => ParameterQualifier::InOut,
-                TokenValue::Const => ParameterQualifier::Const,
+                TokenValue::In => {
+                    dir.get_or_insert(ParameterQualifier::In);
+                }
+                TokenValue::Out => dir = Some(ParameterQualifier::Out),
+                TokenValue::InOut => dir = Some(ParameterQualifier::InOut),
+                TokenValue::Const => is_const = true,
+                TokenValue::PrecisionQualifier(_)
+                | TokenValue::MemoryQualifier(_)
+                | TokenValue::Restrict => {}
                 _ => unreachable!(),
             }
+        }
+        if is_const && matches!(dir, None | Some(ParameterQualifier::In)) {
+            ParameterQualifier::Const
         } else {
-            ParameterQualifier::In
+            dir.unwrap_or(ParameterQualifier::In)
         }
     }
 

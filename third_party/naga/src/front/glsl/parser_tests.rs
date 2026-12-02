@@ -860,3 +860,26 @@ fn expressions() {
         )
         .unwrap();
 }
+
+#[test]
+fn multi_qualifier_parameters_and_struct_members() {
+    let mut frontend = Frontend::default();
+    frontend
+        .parse(
+            &Options::from(ShaderStage::Fragment),
+            r#"
+        #version 450
+        struct Data {
+            highp vec4 color;
+            mediump float weight;
+        };
+        float sum4(in const vec2 a, const in vec2 b, const highp float s, in mediump out Data d) {
+            d.color = vec4(a, b);
+            d.weight = s;
+            return s;
+        }
+        void main() {}
+        "#,
+        )
+        .unwrap();
+}

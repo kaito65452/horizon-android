@@ -633,7 +633,9 @@ impl ParsingContext<'_> {
         let mut align = Alignment::ONE;
 
         loop {
-            // TODO: type_qualifier
+            if self.peek_type_qualifier(frontend) {
+                self.parse_type_qualifiers(frontend, ctx)?;
+            }
 
             let (base_ty, mut meta) = self.parse_type_non_void(frontend, ctx)?;
 

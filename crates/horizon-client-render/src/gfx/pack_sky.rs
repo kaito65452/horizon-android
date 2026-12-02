@@ -132,6 +132,26 @@ pub(super) struct Part {
     pub range: Range<u32>,
 }
 
+/// Which vanilla sky parts `shaders.properties` keeps enabled (`true` by default).
+#[derive(Clone, Copy)]
+pub(super) struct SkyParts {
+    pub sky: bool,
+    pub sun: bool,
+    pub moon: bool,
+    pub stars: bool,
+}
+
+impl Default for SkyParts {
+    fn default() -> Self {
+        Self {
+            sky: true,
+            sun: true,
+            moon: true,
+            stars: true,
+        }
+    }
+}
+
 /// A subdivided hemisphere dome of radius 128 (`y >= 0` for `sign > 0`, `y <= 0` for `sign < 0`),
 /// plus a lower-hemisphere extension when `kind == SKY` so `gbuffers_skybasic` covers the full
 /// 360x180 skybox (including the horizon and below-horizon reflections/sky) without clipping.
@@ -274,7 +294,13 @@ impl PackSky {
     /// fan while the sun is near the horizon, the sun and the moon, the stars and, with the
     /// camera low, the void. `tilt` is the pack's `sunPathRotation` (degrees): the sun, moon
     /// and stars turn with it (7.1).
-    pub fn prepare(&self, queue: &wgpu::Queue, frame: &super::Frame, tilt: f32) -> Vec<Part> {
+    pub fn prepare(
+        &self,
+        queue: &wgpu::Queue,
+        frame: &super::Frame,
+        tilt: f32,
+        show: SkyParts,
+    ) -> Vec<Part> {
         let turn = super::pack_uniforms::tilt_matrix(tilt);
         let sun_angle = frame.sky.sun_angle.to_radians();
         // The fan turns to the other horizon in the afternoon (terrain.wgsl's sunrise_weight).
@@ -312,17 +338,26 @@ impl PackSky {
             textured,
             range,
         };
-        let mut parts = vec![part("SKY", false, sky)];
-        if frame.sky.sunrise_color[3] > 0.001 {
-            parts.push(part("SUNSET", false, sunset));
+        let mut parts = Vec::new();
+        if show.sky && frame.skybox && !frame.sky_blocked {
+            parts.push(part("SKY", false, sky));
+            if frame.sky.sunrise_color[3] > 0.001 {
+                parts.push(part("SUNSET", false, sunset));
+            }
         }
-        for (i, stage) in ["SUN", "MOON"].into_iter().enumerate().take(quads.len()) {
-            parts.push(part(stage, true, i as u32 * 6..i as u32 * 6 + 6));
+        for (i, (stage, enabled)) in [("SUN", show.sun), ("MOON", show.moon)]
+            .into_iter()
+            .enumerate()
+            .take(quads.len())
+        {
+            if enabled {
+                parts.push(part(stage, true, i as u32 * 6..i as u32 * 6 + 6));
+            }
         }
-        if frame.stars.is_some() {
+        if show.stars && !frame.sky_blocked && frame.stars.is_some() {
             parts.push(part("STARS", false, stars));
         }
-        if frame.dark_disc {
+        if show.sky && frame.skybox && !frame.sky_blocked && frame.dark_disc {
             parts.push(part("VOID", false, void));
         }
         parts

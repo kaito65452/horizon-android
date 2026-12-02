@@ -3,13 +3,82 @@
 
 use std::collections::BTreeMap;
 
-/// The Iris feature flags (`iris.features.*`) Horizon has.
-const FEATURES: [&str; 4] = [
+/// The Iris feature flags (`iris.features.*`) Horizon has: `CUSTOM_UNIFORMS` is
+/// `custom.rs`, `SEPARATE_HARDWARE_SAMPLERS` the `shadowtex0HW`/`shadowtex1HW` samplers.
+const FEATURES: [&str; 6] = [
     "COMPUTE_SHADERS",
     "CUSTOM_IMAGES",
+    "CUSTOM_UNIFORMS",
     "ENTITY_TRANSLUCENT",
+    "SEPARATE_HARDWARE_SAMPLERS",
     "SSBO",
 ];
+
+/// PCI vendor ids wgpu reports in `AdapterInfo::vendor`.
+pub mod vendor {
+    pub const AMD: u32 = 0x1002;
+    pub const APPLE: u32 = 0x106B;
+    pub const ARM: u32 = 0x13B5;
+    pub const IMGTEC: u32 = 0x1010;
+    pub const INTEL: u32 = 0x8086;
+    pub const MESA: u32 = 0x10005;
+    pub const NVIDIA: u32 = 0x10DE;
+    pub const QUALCOMM: u32 = 0x5143;
+}
+
+/// The GL vendor and renderer family OptiFine and Iris name a GPU by, from its PCI vendor id and
+/// adapter name: `("ARM", "MALI")` for a Mali-G76 MP12. The renderer falls back to the vendor's
+/// family, then `OTHER`.
+pub fn gpu_family(vendor_id: u32, name: &str) -> (&'static str, &'static str) {
+    let name = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    let vendor = match vendor_id {
+        vendor::ARM => "ARM",
+        vendor::QUALCOMM => "QUALCOMM",
+        vendor::NVIDIA => "NVIDIA",
+        vendor::AMD => "ATI",
+        vendor::INTEL => "INTEL",
+        vendor::APPLE => "APPLE",
+        vendor::MESA => "MESA",
+        vendor::IMGTEC => "OTHER",
+        _ if has(&["mali", "immortalis"]) => "ARM",
+        _ if has(&["adreno"]) => "QUALCOMM",
+        _ if has(&["nvidia", "geforce", "quadro", "rtx"]) => "NVIDIA",
+        _ if has(&["amd", "radeon"]) => "ATI",
+        _ if has(&["intel"]) => "INTEL",
+        _ if has(&["apple"]) => "APPLE",
+        _ if has(&["llvmpipe", "softpipe", "lavapipe"]) => "MESA",
+        _ => "OTHER",
+    };
+    let renderer = if has(&["mali", "immortalis"]) {
+        "MALI"
+    } else if has(&["adreno"]) {
+        "ADRENO"
+    } else if has(&["geforce", "rtx", "gtx"]) {
+        "GEFORCE"
+    } else if has(&["quadro"]) {
+        "QUADRO"
+    } else if has(&["radeon"]) {
+        "RADEON"
+    } else if has(&["intel"]) {
+        "INTEL"
+    } else if has(&["apple"]) {
+        "APPLE"
+    } else if has(&["llvmpipe", "softpipe", "lavapipe", "mesa"]) {
+        "MESA"
+    } else {
+        match vendor {
+            "ARM" => "MALI",
+            "QUALCOMM" => "ADRENO",
+            "NVIDIA" => "GEFORCE",
+            "ATI" => "RADEON",
+            "INTEL" => "INTEL",
+            "APPLE" => "APPLE",
+            _ => "OTHER",
+        }
+    };
+    (vendor, renderer)
+}
 
 /// `MC_VERSION` of the version Horizon plays: 26.3 → 260300.
 pub const MC_VERSION: u32 = mc_version(horizon_core::version::VERSION_ID);
@@ -87,6 +156,7 @@ impl Macros {
             "windows" => "MC_OS_WINDOWS",
             "macos" => "MC_OS_MAC",
             "linux" => "MC_OS_LINUX",
+            "android" => "MC_OS_ANDROID",
             _ => "MC_OS_OTHER",
         };
         m.define(os, "");
@@ -128,6 +198,18 @@ impl Macros {
             .filter(|f| !FEATURES.contains(&f.as_str()))
             .map(|f| format!("the pack requires `{f}`, which is not supported yet"))
             .collect()
+    }
+
+    /// `MC_GL_VENDOR_<vendor>` and `MC_GL_RENDERER_<family>` for the GPU the pack runs on
+    /// (spec 1.5.1), so packs can take their Mali or Adreno paths; `MC_OS_ANDROID` beside
+    /// `MC_OS_LINUX` on Android.
+    pub fn define_gpu(&mut self, vendor_id: u32, adapter_name: &str) {
+        let (vendor, renderer) = gpu_family(vendor_id, adapter_name);
+        self.define(format!("MC_GL_VENDOR_{vendor}"), "");
+        self.define(format!("MC_GL_RENDERER_{renderer}"), "");
+        if cfg!(target_os = "android") {
+            self.define("MC_OS_ANDROID", "");
+        }
     }
 
     pub fn define(&mut self, name: impl Into<String>, value: impl Into<String>) {
@@ -179,7 +261,38 @@ impl Macros {
     /// expansion, so `A` defined as `A + 1` stops. Function-like macros take their arguments
     /// (expanded first, raw beside `##`, which pastes) when a `(` follows their name.
     pub fn expand(&self, text: &str) -> String {
+        // Most lines of a pack name no macro: they skip lexing.
+        if !self.names_any(text) {
+            return text.to_owned();
+        }
         self.expand_hiding(text, &mut Vec::new())
+    }
+
+    /// Whether an identifier of `text` is a macro (or `defined`), without allocating.
+    fn names_any(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            if is_ident_start(c) {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i] as char) {
+                    i += 1;
+                }
+                let word = &text[start..i];
+                if word == "defined" || self.0.contains_key(word) {
+                    return true;
+                }
+            } else if c.is_ascii_digit() {
+                // A number's suffix or exponent (`1e5`, `2u`) is not a name.
+                while i < bytes.len() && (is_ident(bytes[i] as char) || bytes[i] == b'.') {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        false
     }
 
     fn expand_hiding<'a>(&'a self, text: &str, hidden: &mut Vec<&'a str>) -> String {
@@ -189,6 +302,19 @@ impl Macros {
         while i < tokens.len() {
             let word = tokens[i];
             i += 1;
+            if word == "defined" {
+                // `defined X` / `defined(X)` keep their name unexpanded, for `#if`.
+                out.push_str(word);
+                while i < tokens.len() && (tokens[i].trim().is_empty() || tokens[i] == "(") {
+                    out.push_str(tokens[i]);
+                    i += 1;
+                }
+                if let Some(name) = tokens.get(i).filter(|t| t.starts_with(is_ident_start)) {
+                    out.push_str(name);
+                    i += 1;
+                }
+                continue;
+            }
             let Some((name, m)) = self.0.get_key_value(word) else {
                 out.push_str(word);
                 continue;
@@ -232,10 +358,19 @@ impl Macros {
             (0..tokens.len() as isize).contains(&j) && tokens[j as usize] == "##"
         };
         let mut out = String::new();
+        let variadic = params.last().is_some_and(|p| p == "...");
+        let va_args = variadic.then(|| args[(params.len() - 1).min(args.len())..].join(","));
         for (at, token) in tokens.iter().enumerate() {
-            match params.iter().position(|p| p == token) {
-                Some(k) => {
-                    let arg = args.get(k).map_or("", |a| a.trim());
+            let arg = match (*token, &va_args) {
+                ("__VA_ARGS__", Some(va)) => Some(va.as_str()),
+                _ => params
+                    .iter()
+                    .position(|p| p == token && p != "...")
+                    .map(|k| args.get(k).map_or("", |a| a.as_str())),
+            };
+            match arg {
+                Some(arg) => {
+                    let arg = arg.trim();
                     if pasted(at, -1) || pasted(at, 1) {
                         out.push_str(arg);
                     } else {
@@ -351,6 +486,33 @@ mod tests {
     }
 
     #[test]
+    fn gpus_are_named_by_vendor_and_family() {
+        assert_eq!(gpu_family(vendor::ARM, "Mali-G76 MP12"), ("ARM", "MALI"));
+        assert_eq!(gpu_family(0, "Mali-G52 MC2"), ("ARM", "MALI"));
+        assert_eq!(gpu_family(vendor::ARM, "Immortalis-G720"), ("ARM", "MALI"));
+        assert_eq!(
+            gpu_family(vendor::QUALCOMM, "Adreno (TM) 740"),
+            ("QUALCOMM", "ADRENO")
+        );
+        assert_eq!(
+            gpu_family(vendor::NVIDIA, "NVIDIA GeForce RTX 4070"),
+            ("NVIDIA", "GEFORCE")
+        );
+        assert_eq!(
+            gpu_family(vendor::AMD, "AMD Radeon RX 7800"),
+            ("ATI", "RADEON")
+        );
+        assert_eq!(
+            gpu_family(vendor::MESA, "llvmpipe (LLVM 17)"),
+            ("MESA", "MESA")
+        );
+        assert_eq!(gpu_family(0x1234, "Mystery"), ("OTHER", "OTHER"));
+        let mut m = Macros::default();
+        m.define_gpu(vendor::ARM, "Mali-G76 MP12");
+        assert!(m.is_defined("MC_GL_VENDOR_ARM") && m.is_defined("MC_GL_RENDERER_MALI"));
+    }
+
+    #[test]
     fn versions_follow_the_documented_rule() {
         assert_eq!(mc_version("1.21"), 12100);
         assert_eq!(mc_version("1.21.0"), 12100);
@@ -387,5 +549,15 @@ mod tests {
         assert_eq!(m.expand("CAT(N, 2) CAT(col, ortex4)"), "N2 colortex4");
         assert_eq!(m.expand("PI() SQ SQ(1"), "3.14 SQ SQ(1");
         assert_eq!(m.get("SQ"), None);
+    }
+
+    #[test]
+    fn variadic_macros_take_the_rest() {
+        let mut m = Macros::default();
+        m.define_function("CALL", vec!["f".into(), "...".into()], "f(__VA_ARGS__)");
+        m.define_function("ALL", vec!["...".into()], "vec3(__VA_ARGS__)");
+        assert_eq!(m.expand("CALL(max, a, b)"), "max(a, b)");
+        assert_eq!(m.expand("ALL(1, 2, 3)"), "vec3(1, 2, 3)");
+        assert_eq!(m.expand("CALL(g)"), "g()");
     }
 }

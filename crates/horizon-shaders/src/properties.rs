@@ -52,7 +52,7 @@ impl Properties {
             }
             // A directive line ends a continued entry, as the empty line the preprocessor leaves
             // for it would.
-            let mut logical = line.to_owned();
+            let mut logical = strip_inline_comment(line).to_owned();
             while ends_with_continuation(&logical) {
                 logical.pop();
                 let Some((next, n)) = lines.next() else {
@@ -65,7 +65,7 @@ impl Properties {
                     }
                     break;
                 }
-                logical.push_str(next);
+                logical.push_str(strip_inline_comment(next));
             }
             if logical.is_empty() {
                 continue;
@@ -138,6 +138,20 @@ impl Properties {
             Ok(false) => {}
         }
     }
+}
+
+/// Strips trailing `//` C++ comments left outside `#` directives (as JCPP does when
+/// preprocessing `shaders.properties`), while keeping URLs (`http://`) intact.
+fn strip_inline_comment(line: &str) -> &str {
+    let mut from = 0;
+    while let Some(rel) = line[from..].find("//") {
+        let idx = from + rel;
+        if idx == 0 || !line[..idx].ends_with(':') {
+            return line[..idx].trim_end();
+        }
+        from = idx + 2;
+    }
+    line
 }
 
 /// An odd number of trailing backslashes: the last one joins the next line (`\\` is a literal).
@@ -247,5 +261,17 @@ mod tests {
         let lines: Vec<u32> = p.notes.iter().map(|n| n.line).collect();
         assert_eq!(lines, [1, 2, 3, 8, 8]);
         assert!(p.entries.is_empty());
+    }
+
+    #[test]
+    fn inline_comments_are_stripped() {
+        let p = read(
+            "clouds = off // volumetric clouds\n\
+             sky=false//no vanilla sky\n\
+             doc=https://example.com/path // trailing note\n",
+        );
+        assert_eq!(p.get("clouds"), Some("off"));
+        assert_eq!(p.get("sky"), Some("false"));
+        assert_eq!(p.get("doc"), Some("https://example.com/path"));
     }
 }

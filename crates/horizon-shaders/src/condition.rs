@@ -198,7 +198,12 @@ const OPS: [&str; 22] = [
 ];
 
 fn tokens(expr: &str, macros: &Macros) -> Result<Vec<Token>, String> {
-    let expanded = macros.expand(expr);
+    let mut expanded = macros.expand(expr);
+    // `#define HAS_X defined(X)` then `#if HAS_X`: GL drivers (as GCC) resolve the `defined`
+    // a macro expands to.
+    if find_word(&expanded, "defined").is_some() {
+        expanded = resolve_defined(&expanded, macros)?;
+    }
     let mut out = Vec::new();
     let mut rest = expanded.trim_start();
     while let Some(c) = rest.chars().next() {
@@ -378,6 +383,22 @@ mod tests {
         assert_eq!(eval("!defined NOPE"), Ok(1));
         assert_eq!(eval("NOPE == 0"), Ok(1));
         assert_eq!(eval("undefinedFeature"), Ok(0));
+    }
+
+    #[test]
+    fn defined_inside_a_macro_resolves() {
+        let mut m = Macros::default();
+        m.define("WAVES", "");
+        m.define("HAS_WAVES", "defined(WAVES)");
+        m.define("HAS_FOG", "defined FOG");
+        assert_eq!(eval_condition("HAS_WAVES", &m), Ok(1));
+        assert_eq!(
+            eval_condition("HAS_FOG || HAS_WAVES && !HAS_FOG", &m),
+            Ok(1)
+        );
+        assert_eq!(eval_condition("HAS_FOG", &m), Ok(0));
+        m.define("FOG", "1");
+        assert_eq!(eval_condition("HAS_FOG", &m), Ok(1));
     }
 
     /// Float values, as GL drivers read them (I Like Vanilla's `#if AMBIENT_CEL_AMOUNT != 0` with
